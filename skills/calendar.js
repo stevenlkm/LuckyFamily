@@ -1,17 +1,14 @@
-const { execFile } = require("child_process");
+const { execFile, exec } = require("child_process");
 const { Worker } = require("worker_threads");
 const fs = require("fs");
 const path = require("path");
+const os = require("os");
 const logger = require("../utils/logger");
 
-// 記錄已發送過臨近提醒的行程 Key (格式: "eventId_YYYY-MM-DD")，防止重複轟炸
 const notifiedEvents = new Set();
 let lastMorningBriefDate = null;
 let schedulerStarted = false;
 
-/**
- * 偵測優先使用編譯後的 calendar_bin 或 swift 腳本
- */
 function getCalendarExecutable() {
   const binPath = path.join(__dirname, "calendar_bin");
   const swiftPath = path.join(__dirname, "calendar.swift");
@@ -23,7 +20,7 @@ function getCalendarExecutable() {
 }
 
 /**
- * 呼叫原生 Swift/EventKit 讀取指定行事曆行程
+ * 呼叫原生 Swift/EventKit 讀取指定行事曆行程 (支援背景 PM2 自動借用 Terminal TCC 授權)
  */
 function fetchCalendarEvents(calendarName, hoursAhead = 24) {
   return new Promise((resolve, reject) => {
@@ -35,8 +32,53 @@ function fetchCalendarEvents(calendarName, hoursAhead = 24) {
       spawnArgs,
       { timeout: 15000 },
       (error, stdout, stderr) => {
+        const errMsg = (stderr || stdout || error?.message || "").trim();
+
+        // 若 PM2 背景進程被 macOS TCC 阻截，自動透過 osascript 轉交已授權的 Terminal 讀取
+        if (
+          error &&
+          (errMsg.includes("Calendar access is denied") ||
+            errMsg.includes("Mach error 4099"))
+        ) {
+          const tmpJson = path.join(os.tmpdir(), `cal_${Date.now()}.json`);
+          const fullCmd = `"${execInfo.cmd}" ${spawnArgs.map((a) => `"${a}"`).join(" ")} > "${tmpJson}" 2>&1`;
+          const osaCmd = `osascript -e 'tell application "Terminal" to do script "${fullCmd.replace(/"/g, '\\"')}; exit"'`;
+
+          exec(osaCmd, (osaErr) => {
+            if (osaErr) return reject(new Error(errMsg));
+
+            let waited = 0;
+            const timer = setInterval(() => {
+              waited += 500;
+              if (fs.existsSync(tmpJson)) {
+                const raw = fs.readFileSync(tmpJson, "utf8").trim();
+                if (raw.startsWith("[")) {
+                  clearInterval(timer);
+                  try {
+                    fs.unlinkSync(tmpJson);
+                  } catch (e) {}
+                  try {
+                    return resolve(JSON.parse(raw));
+                  } catch (e) {
+                    return reject(
+                      new Error(`解析行事曆 JSON 失敗: ${e.message}`),
+                    );
+                  }
+                }
+              }
+              if (waited >= 10000) {
+                clearInterval(timer);
+                try {
+                  if (fs.existsSync(tmpJson)) fs.unlinkSync(tmpJson);
+                } catch (e) {}
+                reject(new Error(errMsg));
+              }
+            }, 500);
+          });
+          return;
+        }
+
         if (error) {
-          const errMsg = (stderr || stdout || error.message).trim();
           return reject(new Error(errMsg));
         }
 
@@ -51,9 +93,6 @@ function fetchCalendarEvents(calendarName, hoursAhead = 24) {
   });
 }
 
-/**
- * 啟動背景 Worker Thread 呼叫 Ollama 分析行程
- */
 function runCalendarAiWorker(
   bot,
   chatId,
@@ -94,7 +133,6 @@ function runCalendarAiWorker(
         parse_mode: "Markdown",
       });
 
-      // 若設定開啟語音提示且為臨近行程提醒，透過 Mac 喇叭廣播簡短提示
       if (triggerVoice && mode === "upcoming" && events.length > 0) {
         const titles = events.map((e) => e.title).join("同埋");
         const remindMins = process.env.CALENDAR_REMIND_MINS || "30";
@@ -116,9 +154,6 @@ function runCalendarAiWorker(
   });
 }
 
-/**
- * 執行完整查詢與 AI 分析流程 (供手動 /calendar 及每日晨早簡報呼叫)
- */
 async function checkAndAnalyzeCalendar(
   bot,
   chatId,
@@ -158,14 +193,10 @@ async function checkAndAnalyzeCalendar(
   }
 }
 
-/**
- * 背景定時巡檢器 (每 60 秒檢查一次臨近行程與每日晨早簡報)
- */
 function startBackgroundScheduler(bot) {
   if (schedulerStarted) return;
   schedulerStarted = true;
 
-  // 預設發送給第一個管理員或允許用戶
   const targetIds = (
     process.env.ADMIN_TELEGRAM_IDS ||
     process.env.ALLOWED_TELEGRAM_IDS ||
@@ -196,19 +227,17 @@ function startBackgroundScheduler(bot) {
     const enableVoiceAlert =
       (process.env.CALENDAR_VOICE_ALERT || "false").toLowerCase() === "true";
 
-    // 取得香港當前日期與 HH:MM 時間
     const now = new Date();
     const hkDateStr = now.toLocaleDateString("en-CA", {
       timeZone: "Asia/Hong_Kong",
-    }); // YYYY-MM-DD
+    });
     const hkTimeStr = now.toLocaleTimeString("en-GB", {
       timeZone: "Asia/Hong_Kong",
       hour: "2-digit",
       minute: "2-digit",
-    }); // HH:MM
+    });
 
     try {
-      // 1. 檢查是否到達每日晨早簡報時間
       if (
         morningBriefTime &&
         hkTimeStr === morningBriefTime &&
@@ -219,15 +248,13 @@ function startBackgroundScheduler(bot) {
         await checkAndAnalyzeCalendar(bot, primaryChatId, calendarName, 24);
       }
 
-      // 2. 輕量級巡檢未來 2 小時行程，檢查是否有需要提前 N 分鐘提醒的項目
       const events = await fetchCalendarEvents(calendarName, 2);
       const upcomingToNotify = [];
 
       events.forEach((ev) => {
-        if (ev.isAllDay) return; // 全天事件由晨早簡報處理，不作倒數分鐘提醒
+        if (ev.isAllDay) return;
 
         const uniqueKey = `${ev.id}_${hkDateStr}`;
-        // 當距離開始時間介乎 1 分鐘至 remindMins 分鐘之間，且尚未提醒過
         if (
           ev.minutesUntilStart > 0 &&
           ev.minutesUntilStart <= remindMins &&
@@ -253,7 +280,6 @@ function startBackgroundScheduler(bot) {
         );
       }
     } catch (err) {
-      // 背景靜默記錄錯誤，避免每分鐘洗版 Telegram
       logger.error("CalendarSkill", "背景巡檢行事曆時發生異常", err.message);
     }
   }, 60 * 1000);
@@ -263,7 +289,6 @@ module.exports = {
   name: "Mac Calendar AI",
   description: "Mac 行事曆讀取與 Ollama 智能時間提醒",
   init: (bot) => {
-    // 若主程式支援 init hook 則自動啟動排程
     startBackgroundScheduler(bot);
   },
   commands: [
@@ -272,7 +297,6 @@ module.exports = {
       desc: "讀取指定 Mac 行事曆行程並由 Ollama AI 分析 (用法: `/calendar` 或 `/cal 行事曆名稱`)",
       regex: /^\/(calendar|cal)(?:\s+(.+))?$/,
       handler: async (bot, msg, match) => {
-        // 確保排程器在首次呼叫時亦已啟動 (雙重保險)
         startBackgroundScheduler(bot);
 
         const chatId = msg.chat.id;
