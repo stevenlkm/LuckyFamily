@@ -48,6 +48,36 @@ bot.safeSendMessage = async function (chatId, text, options = {}) {
   }
 };
 
+/**
+ * 📢 向所有 ALLOWED_TELEGRAM_IDS 白名單用戶發送審計與 AI 報告通知
+ * @param {string} text - 通知內容
+ * @param {object} options - Telegram 發送選項
+ * @param {number|string|null} excludeChatId - 排除已直接接收過訊息的 chatId (避免同一人重複收到)
+ */
+bot.broadcastToAllowedTelegramUsers = async function (
+  text,
+  options = {},
+  excludeChatId = null,
+) {
+  if (allowedIds.length === 0) return;
+
+  const tasks = allowedIds
+    .filter(
+      (id) => excludeChatId === null || String(id) !== String(excludeChatId),
+    )
+    .map((targetId) => {
+      return bot.safeSendMessage(targetId, text, options).catch((err) => {
+        logger.error(
+          "TelegramBot",
+          `廣播通知至白名單用戶 [Chat:${targetId}] 失敗`,
+          err,
+        );
+      });
+    });
+
+  await Promise.allSettled(tasks);
+};
+
 bot.activeTasksMap = new Map();
 
 bot.registerActiveTask = function (chatId, taskId, cancelHandler) {
@@ -125,6 +155,7 @@ function loadSkills() {
 
           bot.onText(pattern, (msg, match) => {
             if (!isAuthorized(msg)) return;
+            msg.platform = "Telegram";
             cmdObj.handler(bot, msg, match);
           });
 
@@ -205,6 +236,7 @@ bot.on("callback_query", (query) => {
     const fakeMsg = {
       chat: { id: chatId },
       from: query.from,
+      platform: "Telegram",
       text: `/${targetCmd}`,
     };
 
@@ -247,7 +279,6 @@ bot.onText(/\/start|\/help/, (msg) => {
     helpMsg += `\n`;
   });
 
-  // 將按鈕排成每行 3 個的 Inline Keyboard
   const inlineKeyboard = [];
   for (let i = 0; i < cmdButtons.length; i += 3) {
     inlineKeyboard.push(cmdButtons.slice(i, i + 3));

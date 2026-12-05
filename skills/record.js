@@ -11,9 +11,6 @@ let isAiProcessing = false;
 const recordingQueue = [];
 const aiQueue = [];
 
-/**
- * 自動偵測優先使用編譯後的 record_bin 還是 swift 腳本
- */
 function getRecordExecutable() {
   const binPath = path.join(__dirname, "record_bin");
   const swiftPath = path.join(__dirname, "record.swift");
@@ -25,14 +22,14 @@ function getRecordExecutable() {
 }
 
 /**
- * 處理 AI 分析 Task Queue (FIFO 順序執行)
+ * 處理 AI 分析 Task Queue (FIFO 順序執行，並將分析報告轉發給所有 ALLOWED_TELEGRAM_IDS)
  */
 function processNextAiTask() {
   if (isAiProcessing || aiQueue.length === 0) return;
 
   isAiProcessing = true;
   const task = aiQueue.shift();
-  const { bot, chatId, tmpFilePath, contextPrompt } = task;
+  const { bot, chatId, tmpFilePath, contextPrompt, senderMeta } = task;
 
   const ollamaHost = process.env.OLLAMA_HOST || "http://localhost:11434";
   const ollamaModel = process.env.OLLAMA_MODEL || "gemma4:12b";
@@ -73,8 +70,28 @@ function processNextAiTask() {
   worker.on("message", async (result) => {
     if (result.success) {
       logger.info("RecordSkill", `Ollama (${ollamaModel}) AI 分析成功完成`);
-      const report = `🧠 *Ollama (${ollamaModel}) 對話分析報告*\n\n${result.analysis}`;
+      const sourceLine = senderMeta
+        ? `📌 *觸發來源*：${senderMeta.platform} - ${senderMeta.displayName}\n`
+        : "";
+      const contextLine = contextPrompt
+        ? `🗣️ *廣播語句*：「${contextPrompt}」\n`
+        : "";
+
+      const report = `🧠 *Ollama (${ollamaModel}) 對話分析報告*\n${sourceLine}${contextLine}\n${result.analysis}`;
+
+      // 1. 發送給原發起指令的用戶 (Telegram 或 Line)
       await bot.safeSendMessage(chatId, report, { parse_mode: "Markdown" });
+
+      // 2. 一併轉發給 Telegram 內所有 ALLOWED_TELEGRAM_IDS (若原發起者已在 Telegram 則自動去重避免重複發送)
+      if (typeof bot.broadcastToAllowedTelegramUsers === "function") {
+        const isOrigTelegram = senderMeta && senderMeta.platform === "Telegram";
+        const excludeId = isOrigTelegram ? chatId : null;
+        await bot.broadcastToAllowedTelegramUsers(
+          report,
+          { parse_mode: "Markdown" },
+          excludeId,
+        );
+      }
     } else {
       logger.error("RecordSkill", `AI 分析失敗: ${result.error}`);
       await bot.safeSendMessage(chatId, `⚠️ AI 分析失敗：\n${result.error}`);
@@ -89,8 +106,14 @@ function processNextAiTask() {
   });
 }
 
-function enqueueAiTask(bot, chatId, tmpFilePath, contextPrompt) {
-  aiQueue.push({ bot, chatId, tmpFilePath, contextPrompt });
+function enqueueAiTask(
+  bot,
+  chatId,
+  tmpFilePath,
+  contextPrompt,
+  senderMeta = null,
+) {
+  aiQueue.push({ bot, chatId, tmpFilePath, contextPrompt, senderMeta });
   processNextAiTask();
 }
 
@@ -103,10 +126,17 @@ function processNextRecordTask() {
     nextTask.msg,
     nextTask.durationSeconds,
     nextTask.contextPrompt,
+    nextTask.senderMeta,
   );
 }
 
-function executeRecord(bot, msg, durationSeconds, contextPrompt) {
+function executeRecord(
+  bot,
+  msg,
+  durationSeconds,
+  contextPrompt,
+  senderMeta = null,
+) {
   isRecording = true;
   const chatId = msg.chat.id;
   const tmpFilePath = path.join(os.tmpdir(), `rec_${Date.now()}.m4a`);
@@ -124,7 +154,6 @@ function executeRecord(bot, msg, durationSeconds, contextPrompt) {
     `🎙️ 正在進行 ${durationSeconds} 秒現場環境錄音，請稍候...`,
   );
 
-  // 設定超時時間為 durationSeconds + 15 秒，確保 60 秒錄音完整結束才傳送
   const childProc = execFile(
     execInfo.cmd,
     spawnArgs,
@@ -174,11 +203,11 @@ function executeRecord(bot, msg, durationSeconds, contextPrompt) {
               caption: `🎙️ Mac Studio ${durationSeconds} 秒現場環境錄音`,
             });
 
-            enqueueAiTask(bot, chatId, tmpFilePath, contextPrompt);
+            enqueueAiTask(bot, chatId, tmpFilePath, contextPrompt, senderMeta);
           }
         }
       } catch (err) {
-        logger.error("RecordSkill", "傳送錄音失敗", err);
+        logger.error("RecordSkill", "傳送語音訊息至 Telegram 失敗", err);
         bot.safeSendMessage(chatId, `❌ 傳送錄音失敗: ${err.message}`);
         if (fs.existsSync(tmpFilePath)) fs.unlinkSync(tmpFilePath);
       } finally {
@@ -213,9 +242,16 @@ async function startRecordTask(
   msg,
   durationSeconds = 60,
   contextPrompt = null,
+  senderMeta = null,
 ) {
   if (isRecording) {
-    recordingQueue.push({ bot, msg, durationSeconds, contextPrompt });
+    recordingQueue.push({
+      bot,
+      msg,
+      durationSeconds,
+      contextPrompt,
+      senderMeta,
+    });
     logger.info(
       "RecordSkill",
       `當前正在錄音，任務已加入佇列 (排隊數: ${recordingQueue.length})`,
@@ -226,7 +262,7 @@ async function startRecordTask(
     );
   }
 
-  executeRecord(bot, msg, durationSeconds, contextPrompt);
+  executeRecord(bot, msg, durationSeconds, contextPrompt, senderMeta);
 }
 
 module.exports = {
@@ -239,7 +275,21 @@ module.exports = {
       desc: "進行 1 分鐘現場環境錄音、發送語音訊息並觸發 Ollama AI 對話分析 (別名: /rec)",
       regex: /^\/(record|rec)$/,
       handler: async (bot, msg) => {
-        await startRecordTask(bot, msg, 60);
+        const platform =
+          msg.platform ||
+          (String(msg.chat.id).startsWith("U") ? "Line" : "Telegram");
+        const userId = msg.from ? msg.from.id : msg.chat.id;
+        const firstName =
+          msg.from && msg.from.first_name ? msg.from.first_name : "Unknown";
+        const username =
+          msg.from && msg.from.username ? ` (@${msg.from.username})` : "";
+        const senderMeta = {
+          platform,
+          userId,
+          displayName: `${firstName}${username}`,
+        };
+
+        await startRecordTask(bot, msg, 60, null, senderMeta);
       },
     },
   ],

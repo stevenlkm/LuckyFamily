@@ -8,6 +8,32 @@ const lineRichMenu = require("./lineRichMenu");
 
 const tempMediaStore = new Map();
 const pendingReplyMap = new Map();
+const lineProfileCache = new Map();
+
+/**
+ * 取得 Line 用戶顯示名稱 (附帶記憶體緩存，避免重複請求 API)
+ */
+async function getLineUserDisplayName(userId) {
+  if (!userId || !userId.startsWith("U")) return "Line User";
+  if (lineProfileCache.has(userId)) return lineProfileCache.get(userId);
+
+  const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
+  if (!accessToken) return "Line User";
+
+  try {
+    const res = await fetch(`https://api.line.me/v2/bot/profile/${userId}`, {
+      headers: { Authorization: `Bearer ${accessToken}` },
+    });
+    if (res.ok) {
+      const profile = await res.json();
+      if (profile.displayName) {
+        lineProfileCache.set(userId, profile.displayName);
+        return profile.displayName;
+      }
+    }
+  } catch (e) {}
+  return "Line User";
+}
 
 function stripMarkdown(text) {
   if (!text) return "";
@@ -17,10 +43,6 @@ function stripMarkdown(text) {
     .replace(/`{1,3}([\s\S]*?)`{1,3}/g, "$1");
 }
 
-/**
- * 將 Telegram Inline Keyboard 轉換為 Line Quick Reply 按鈕
- * 同時支援 callback_data (postback) 與 direct_cmd (直接發送指令)
- */
 function convertKeyboardToQuickReply(replyMarkup) {
   if (!replyMarkup || !Array.isArray(replyMarkup.inline_keyboard))
     return undefined;
@@ -28,7 +50,7 @@ function convertKeyboardToQuickReply(replyMarkup) {
   const items = [];
   replyMarkup.inline_keyboard.forEach((row) => {
     row.forEach((btn) => {
-      if (items.length >= 13) return; // Line Quick Reply 上限 13 個按鈕
+      if (items.length >= 13) return;
 
       if (btn.text && btn.direct_cmd) {
         items.push({
@@ -284,9 +306,6 @@ function createLineBotAdapter(tgBot, replyState) {
   return adapter;
 }
 
-/**
- * 動態建立所有指令的 Quick Reply 互動按鈕選單 (供 /help 呼叫，與 /device、/cctv 體驗一致)
- */
 function buildAllCommandsKeyboard(loadedSkills) {
   const cmdLabels = {
     say: "🗣️ /say 廣播",
@@ -323,7 +342,6 @@ function buildAllCommandsKeyboard(loadedSkills) {
     });
   });
 
-  // 加上系統內建刷新選單按鈕
   buttons.push([{ text: cmdLabels.richmenu, direct_cmd: "/richmenu" }]);
 
   return { inline_keyboard: buttons };
@@ -405,7 +423,6 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
       const deviceModule = require("../skills/device");
       deviceModule.handleDeviceCallback(lineAdapter, fakeQuery, actionKey);
     } else if (data.startsWith("cmd_")) {
-      // 支援從 Inline Button 觸發對應指令
       const targetCmd = data.replace("cmd_", "");
       event.type = "message";
       event.message = { type: "text", text: `/${targetCmd}` };
@@ -417,10 +434,12 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
   if (event.type === "message" && event.message) {
     const msgType = event.message.type;
     const text = msgType === "text" ? event.message.text.trim() : "";
+    const displayName = await getLineUserDisplayName(userId);
 
     const fakeMsg = {
       chat: { id: userId },
-      from: { id: userId, first_name: "Line User" },
+      from: { id: userId, first_name: displayName },
+      platform: "Line",
       text: text,
     };
 

@@ -5,15 +5,72 @@ const logger = require("../utils/logger");
 let lastSpokenText = null;
 
 /**
- * 核心廣播功能 (與錄音獨立解耦，播報成功即時完成，隨後非同步連動錄音)
+ * 提取發送者身份與平台標籤
+ */
+function extractSenderMeta(msg) {
+  const platform =
+    msg.platform || (String(msg.chat.id).startsWith("U") ? "Line" : "Telegram");
+  const userId = msg.from ? msg.from.id : msg.chat.id;
+  const firstName =
+    msg.from && msg.from.first_name ? msg.from.first_name : "Unknown";
+  const username =
+    msg.from && msg.from.username ? ` (@${msg.from.username})` : "";
+
+  return {
+    platform,
+    userId,
+    displayName: `${firstName}${username}`,
+    summaryTag: `【${platform}】${firstName}${username} (ID: \`${userId}\`)`,
+  };
+}
+
+/**
+ * 核心廣播功能 (播報成功後向所有 ALLOWED_TELEGRAM_IDS 彙報，並將發送者資訊傳遞給後續 AI 分析)
  */
 function broadcastText(bot, msg, textToSay) {
   const chatId = msg.chat.id;
   const hasChinese = /[\u4e00-\u9fff]/.test(textToSay);
   const voice = hasChinese ? "Sin-Ji" : "Samantha";
+  const senderMeta = extractSenderMeta(msg);
 
   lastSpokenText = textToSay;
-  logger.task(chatId, "tts", `開始執行 say 語音廣播: "${textToSay}"`);
+  logger.task(
+    chatId,
+    "tts",
+    `[${senderMeta.platform}] ${senderMeta.displayName} 執行 say 語音廣播: "${textToSay}"`,
+  );
+
+  const onBroadcastSuccess = async (langLabel) => {
+    // 1. 回覆發起指令的原用戶
+    await bot.safeSendMessage(
+      chatId,
+      `🔊 已在 Mac Studio 廣播 (${langLabel}): "${textToSay}"`,
+    );
+
+    // 2. 向所有 ALLOWED_TELEGRAM_IDS 彙報誰在哪個平台講了什麼
+    if (typeof bot.broadcastToAllowedTelegramUsers === "function") {
+      const auditReport =
+        `📢 *語音廣播系統通知 (/say)*\n` +
+        `• *平台來源*：${senderMeta.platform}\n` +
+        `• *發送用戶*：${senderMeta.displayName} (\`${senderMeta.userId}\`)\n` +
+        `• *廣播內容*：「${textToSay}」`;
+
+      bot
+        .broadcastToAllowedTelegramUsers(auditReport, {
+          parse_mode: "Markdown",
+        })
+        .catch((err) => {
+          logger.error("TtsSkill", "發送 /say 審計通知至白名單用戶失敗", err);
+        });
+    }
+
+    // 3. 非同步獨立連動現場錄音與 AI 分析，並帶入 senderMeta 供 AI 分析完成後一併轉發給所有白名單用戶
+    recordSkill
+      .startRecordTask(bot, msg, 60, textToSay, senderMeta)
+      .catch((err) => {
+        logger.error("TtsSkill", "廣播後連動錄音發生非同步異常", err);
+      });
+  };
 
   execFile("say", ["-v", voice, textToSay], async (error) => {
     if (error) {
@@ -29,34 +86,14 @@ function broadcastText(bot, msg, textToSay) {
             `❌ 廣播失敗: ${fallbackErr.message}`,
           );
         }
-
-        // 1. 獨立完成 /say 成功通知
         logger.info("TtsSkill", `廣播 (預設語音) 成功完成: "${textToSay}"`);
-        await bot.safeSendMessage(
-          chatId,
-          `🔊 已廣播 (預設語音): "${textToSay}"`,
-        );
-
-        // 2. 非同步獨立連動現場錄音 (完全不干擾 /say 成功狀態)
-        recordSkill.startRecordTask(bot, msg, 60, textToSay).catch((err) => {
-          logger.error("TtsSkill", "廣播後連動錄音發生非同步異常", err);
-        });
+        await onBroadcastSuccess("預設語音");
       });
     }
 
     const langName = hasChinese ? "廣東話" : "英文";
     logger.info("TtsSkill", `廣播 (${langName}) 成功完成: "${textToSay}"`);
-
-    // 1. 獨立完成 /say 成功通知
-    await bot.safeSendMessage(
-      chatId,
-      `🔊 已在 Mac Studio 廣播 (${langName}): "${textToSay}"`,
-    );
-
-    // 2. 非同步獨立連動現場錄音 (完全不干擾 /say 成功狀態)
-    recordSkill.startRecordTask(bot, msg, 60, textToSay).catch((err) => {
-      logger.error("TtsSkill", "廣播後連動錄音發生非同步異常", err);
-    });
+    await onBroadcastSuccess(langName);
   });
 }
 
