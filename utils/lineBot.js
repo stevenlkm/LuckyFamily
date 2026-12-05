@@ -3,18 +3,11 @@ const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const { Readable } = require("stream");
 const logger = require("./logger");
 
-// 暫存媒體檔案映射表 (供 Line API 透過 HTTPS 讀取截圖與錄音)
 const tempMediaStore = new Map();
-
-// Line 用戶多輪對話狀態 (支援 /say, /google, /print 兩步輸入)
 const pendingReplyMap = new Map();
 
-/**
- * 清理 Markdown 符號，讓 Line 純文字訊息更美觀易讀
- */
 function stripMarkdown(text) {
   if (!text) return "";
   return String(text)
@@ -23,9 +16,6 @@ function stripMarkdown(text) {
     .replace(/`{1,3}([\s\S]*?)`{1,3}/g, "$1");
 }
 
-/**
- * 將 Telegram Inline Keyboard 轉換為 Line Quick Reply 按鈕
- */
 function convertKeyboardToQuickReply(replyMarkup) {
   if (!replyMarkup || !Array.isArray(replyMarkup.inline_keyboard))
     return undefined;
@@ -38,7 +28,7 @@ function convertKeyboardToQuickReply(replyMarkup) {
           type: "action",
           action: {
             type: "postback",
-            label: btn.text.substring(0, 20), // Line Quick Reply label 上限 20 字元
+            label: btn.text.substring(0, 20),
             data: btn.callback_data,
             displayText: btn.text,
           },
@@ -50,9 +40,6 @@ function convertKeyboardToQuickReply(replyMarkup) {
   return items.length > 0 ? { items } : undefined;
 }
 
-/**
- * 註冊臨時媒體檔案並回傳公開 HTTPS URL
- */
 function registerTempMedia(filePath, contentType) {
   const baseUrl = (process.env.PUBLIC_BASE_URL || "").replace(/\/$/, "");
   if (!baseUrl) return null;
@@ -61,13 +48,12 @@ function registerTempMedia(filePath, contentType) {
   tempMediaStore.set(token, {
     filePath,
     contentType,
-    expiresAt: Date.now() + 10 * 60 * 1000, // 10 分鐘後自動過期清理
+    expiresAt: Date.now() + 10 * 60 * 1000,
   });
 
   return `${baseUrl}/media/${token}`;
 }
 
-// 定期清理過期媒體檔案
 setInterval(() => {
   const now = Date.now();
   for (const [token, item] of tempMediaStore.entries()) {
@@ -80,9 +66,6 @@ setInterval(() => {
   }
 }, 60 * 1000);
 
-/**
- * 呼叫 Line Messaging API 發送訊息 (優先使用 replyToken，超時或無 token 則自動降級為 Push API)
- */
 async function sendLineMessages(userId, messages, replyState = null) {
   const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
   if (!accessToken || !userId || !messages || messages.length === 0) return;
@@ -92,7 +75,6 @@ async function sendLineMessages(userId, messages, replyState = null) {
     Authorization: `Bearer ${accessToken}`,
   };
 
-  // 若仍有未使用的 replyToken 且未超過 45 秒，使用免費 Reply API
   if (
     replyState &&
     replyState.token &&
@@ -120,7 +102,6 @@ async function sendLineMessages(userId, messages, replyState = null) {
     }
   }
 
-  // 使用 Push API 發送
   try {
     const res = await fetch("https://api.line.me/v2/bot/message/push", {
       method: "POST",
@@ -139,9 +120,6 @@ async function sendLineMessages(userId, messages, replyState = null) {
   }
 }
 
-/**
- * 主動推播純文字通知給所有 Line 管理員 (用於行事曆提醒等系統廣播)
- */
 async function pushToLineAdmins(text) {
   const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
   if (!accessToken) return;
@@ -161,9 +139,6 @@ async function pushToLineAdmins(text) {
   }
 }
 
-/**
- * 建立與 Telegram Bot 完全相容的 Line Proxy Adapter，讓所有現有 Skill 零修改互通
- */
 function createLineBotAdapter(tgBot, replyState) {
   const adapter = Object.create(tgBot);
 
@@ -174,8 +149,6 @@ function createLineBotAdapter(tgBot, replyState) {
     if (quickReply) msgPayload.quickReply = quickReply;
 
     await sendLineMessages(chatId, [msgPayload], replyState);
-
-    // 模擬 Telegram 回傳 sentMsg 物件供 onReplyToMessage 使用
     return { message_id: `line_${Date.now()}`, chat: { id: chatId } };
   };
 
@@ -184,7 +157,6 @@ function createLineBotAdapter(tgBot, replyState) {
   adapter.sendPhoto = async function (chatId, photoInput, options = {}) {
     const tmpImg = path.join(os.tmpdir(), `line_img_${Date.now()}.jpg`);
 
-    // 將 Stream 或檔案路徑複製到臨時目錄供 Line 下載
     if (typeof photoInput === "string" && fs.existsSync(photoInput)) {
       fs.copyFileSync(photoInput, tmpImg);
     } else if (photoInput && typeof photoInput.pipe === "function") {
@@ -288,7 +260,6 @@ function createLineBotAdapter(tgBot, replyState) {
   };
 
   adapter.removeListener = function (event, listener) {
-    // 清理對應的對話等待狀態
     for (const [k, v] of pendingReplyMap.entries()) {
       if (v === listener) pendingReplyMap.delete(k);
     }
@@ -297,19 +268,25 @@ function createLineBotAdapter(tgBot, replyState) {
   return adapter;
 }
 
-/**
- * 處理單一 Line Webhook 事件
- */
 async function handleLineEvent(event, tgBot, loadedSkills) {
   const userId =
     event.source &&
     (event.source.userId || event.source.groupId || event.source.roomId);
   if (!userId) return;
 
+  // ⚠️ 關鍵優化：任何 Line 事件進來都即時紀錄 Line User ID 至 app.log，方便用戶直接複製貼入 .env
+  logger.info(
+    "LineBot",
+    `📥 收到 Line 事件 (${event.type}) | 你的 Line User ID: ${userId}`,
+  );
+
   const allowedLineIds = (process.env.ALLOWED_LINE_IDS || "")
     .split(",")
     .map((id) => id.trim())
-    .filter((id) => id.length > 0);
+    .filter(
+      (id) =>
+        id.length > 0 && !id.includes("your_") && !id.includes("U1234567890"),
+    );
 
   const replyState = {
     userId,
@@ -317,6 +294,21 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
     timestamp: Date.now(),
     used: false,
   };
+
+  // 加入好友 (Follow) 事件時直接回覆 User ID
+  if (event.type === "follow") {
+    await sendLineMessages(
+      userId,
+      [
+        {
+          type: "text",
+          text: `👋 歡迎使用 Lucky Family Agent！\n\n你的專屬 Line User ID 為：\n${userId}\n\n請將此 ID 貼入 Mac Studio 的 .env (ALLOWED_LINE_IDS 與 ADMIN_LINE_IDS) 即可啟用完整控制權限！`,
+        },
+      ],
+      replyState,
+    );
+    return;
+  }
 
   // 白名單權限驗證
   if (allowedLineIds.length > 0 && !allowedLineIds.includes(userId)) {
@@ -326,7 +318,7 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
       [
         {
           type: "text",
-          text: `⛔ 存取被拒絕：你的 Line User ID (${userId}) 不在白名單內。`,
+          text: `⛔ 存取被拒絕：你的 Line User ID 不在白名單內。\n\n請複製以下 ID 貼入 .env 的 ALLOWED_LINE_IDS：\n${userId}`,
         },
       ],
       replyState,
@@ -336,7 +328,6 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
 
   const lineAdapter = createLineBotAdapter(tgBot, replyState);
 
-  // 1. 處理按鈕點擊 Postback 事件 (對應 Telegram Inline Keyboard)
   if (event.type === "postback" && event.postback && event.postback.data) {
     const data = event.postback.data;
     logger.info("LineBot", `收到 Postback [User:${userId}]: ${data}`);
@@ -359,12 +350,10 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
     return;
   }
 
-  // 2. 處理訊息事件 (文字 / 圖片 / 檔案)
   if (event.type === "message" && event.message) {
     const msgType = event.message.type;
     const text = msgType === "text" ? event.message.text.trim() : "";
 
-    // 建構模擬 Telegram msg 物件
     const fakeMsg = {
       chat: { id: userId },
       from: { id: userId, first_name: "Line User" },
@@ -380,23 +369,26 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
       };
     }
 
-    // 檢查是否處於多輪對話等待狀態 (如 /say, /google, /print)
     if (pendingReplyMap.has(userId)) {
       const listener = pendingReplyMap.get(userId);
       pendingReplyMap.delete(userId);
       listener(fakeMsg);
-
-      // 若用戶輸入的是 / 開頭新指令，退出對話後繼續往下執行該指令
       if (!text.startsWith("/")) return;
     }
 
     if (msgType !== "text") return;
 
-    logger.info("LineBot", `收到訊息 [User:${userId}]: ${text}`);
+    // 內建 /myid 指令：方便隨時查詢自己的 Line User ID
+    if (/^\/myid$/i.test(text)) {
+      await lineAdapter.safeSendMessage(
+        userId,
+        `🆔 你的 Line User ID：\n${userId}`,
+      );
+      return;
+    }
 
-    // 內建 /start 或 /help 指令
     if (/^\/(start|help)$/i.test(text)) {
-      let helpMsg = `🏠 Mac Studio 家居遙控系統 (Line 雙通道版)\n\n可用指令：\n\n`;
+      let helpMsg = `🏠 Mac Studio 家居遙控系統 (Line 雙通道版)\n\n你的 Line ID: ${userId}\n\n可用指令：\n\n`;
       loadedSkills.forEach((skill) => {
         helpMsg += `【${skill.description || skill.name}】\n`;
         skill.commands.forEach((c) => {
@@ -408,7 +400,6 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
       return;
     }
 
-    // 遍歷所有已載入的 Skills 進行指令匹配
     for (const skill of loadedSkills) {
       if (!Array.isArray(skill.commands)) continue;
       for (const cmdObj of skill.commands) {
@@ -424,9 +415,6 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
   }
 }
 
-/**
- * 啟動 Line Webhook HTTP Server
- */
 function startLineServer(tgBot, loadedSkills) {
   const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
   const channelSecret = process.env.LINE_CHANNEL_SECRET;
@@ -442,7 +430,6 @@ function startLineServer(tgBot, loadedSkills) {
   const port = parseInt(process.env.LINE_PORT || "3005", 10);
 
   const server = http.createServer((req, res) => {
-    // 1. 臨時媒體檔案提供路由 (供 Line 伺服器下載 CCTV 截圖或錄音)
     if (req.method === "GET" && req.url.startsWith("/media/")) {
       const token = req.url.replace("/media/", "").split("?")[0];
       const media = tempMediaStore.get(token);
@@ -456,7 +443,6 @@ function startLineServer(tgBot, loadedSkills) {
       return fs.createReadStream(media.filePath).pipe(res);
     }
 
-    // 2. 健康檢查路由
     if (req.method === "GET" && req.url === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
       return res.end(
@@ -464,14 +450,12 @@ function startLineServer(tgBot, loadedSkills) {
       );
     }
 
-    // 3. Line Webhook 接收路由
     if (req.method === "POST" && req.url === "/line/webhook") {
       let body = "";
       req.on("data", (chunk) => {
         body += chunk.toString();
       });
       req.on("end", () => {
-        // 驗證 X-Line-Signature (HMAC-SHA256)
         const signature = req.headers["x-line-signature"];
         const hash = crypto
           .createHmac("sha256", channelSecret)
@@ -484,7 +468,6 @@ function startLineServer(tgBot, loadedSkills) {
           return res.end("Invalid Signature");
         }
 
-        // Line 規範：必須立即回傳 200 OK
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end("{}");
 

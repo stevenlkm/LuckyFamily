@@ -109,7 +109,10 @@ function loadSkills() {
     fs.mkdirSync(skillsDir);
   }
 
-  const files = fs.readdirSync(skillsDir).filter((f) => f.endsWith(".js"));
+  // ⚠️ 關鍵修復：過濾掉 *Worker.js 背景線程檔案，避免主線程誤當成 Skill 載入導致 workerData is null 報錯
+  const files = fs
+    .readdirSync(skillsDir)
+    .filter((f) => f.endsWith(".js") && !f.endsWith("Worker.js"));
   const rawTelegramCommands = [];
 
   files.forEach((file) => {
@@ -118,7 +121,6 @@ function loadSkills() {
       const skill = require(skillPath);
       loadedSkills.push(skill);
 
-      // 若 Skill 具備 init 生命週期勾子 (例如背景行事曆巡檢排程)，啟動時自動初始化
       if (typeof skill.init === "function") {
         skill.init(bot);
       }
@@ -177,7 +179,7 @@ function loadSkills() {
 
 loadSkills();
 
-// 啟動 Line Bot 雙通道服務 (若 .env 有設定 Line Token 則自動開啟)
+// 啟動 Line Bot 雙通道服務
 lineBot.startLineServer(bot, loadedSkills);
 
 // 監聽 Inline Keyboard 按鈕點擊
