@@ -3,6 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const TelegramBot = require("node-telegram-bot-api");
 const logger = require("./utils/logger");
+const lineBot = require("./utils/lineBot");
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
 const allowedIds = (process.env.ALLOWED_TELEGRAM_IDS || "")
@@ -32,6 +33,10 @@ process.on("unhandledRejection", (reason) => {
  */
 bot.safeSendMessage = async function (chatId, text, options = {}) {
   try {
+    // 若為主動行事曆提醒，同步鏡像推播至 Line 管理員
+    if (typeof text === "string" && text.includes("Mac 行事曆智能時間提示")) {
+      lineBot.pushToLineAdmins(text).catch(() => {});
+    }
     return await bot.sendMessage(chatId, text, options);
   } catch (err) {
     if (err.message && err.message.includes("can't parse entities")) {
@@ -113,6 +118,11 @@ function loadSkills() {
       const skill = require(skillPath);
       loadedSkills.push(skill);
 
+      // 若 Skill 具備 init 生命週期勾子 (例如背景行事曆巡檢排程)，啟動時自動初始化
+      if (typeof skill.init === "function") {
+        skill.init(bot);
+      }
+
       if (Array.isArray(skill.commands)) {
         skill.commands.forEach((cmdObj) => {
           const pattern =
@@ -166,6 +176,9 @@ function loadSkills() {
 }
 
 loadSkills();
+
+// 啟動 Line Bot 雙通道服務 (若 .env 有設定 Line Token 則自動開啟)
+lineBot.startLineServer(bot, loadedSkills);
 
 // 監聽 Inline Keyboard 按鈕點擊
 bot.on("callback_query", (query) => {
