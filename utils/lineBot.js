@@ -10,9 +10,16 @@ const tempMediaStore = new Map();
 const pendingReplyMap = new Map();
 const lineProfileCache = new Map();
 
+// 保留全域 Telegram Bot 參考，供省額度模式自動轉發後續媒體與報告
+let globalTgBotRef = null;
+
 /**
- * 取得 Line 用戶顯示名稱 (附帶記憶體緩存，避免重複請求 API)
+ * 檢查是否啟用省額度模式 (預設開啟 true，避免用爆每月 200 則 Push 額度)
  */
+function isReplyOnlyMode() {
+  return (process.env.LINE_REPLY_ONLY_MODE || "true").toLowerCase() === "true";
+}
+
 async function getLineUserDisplayName(userId) {
   if (!userId || !userId.startsWith("U")) return "Line User";
   if (lineProfileCache.has(userId)) return lineProfileCache.get(userId);
@@ -104,15 +111,21 @@ setInterval(() => {
   }
 }, 60 * 1000);
 
+/**
+ * 呼叫 Line Messaging API 發送訊息
+ * ⚠️ 當 LINE_REPLY_ONLY_MODE=true 時，嚴格只使用免費 Reply API，絕不呼叫會扣減 200 次額度的 Push API
+ */
 async function sendLineMessages(userId, messages, replyState = null) {
   const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
-  if (!accessToken || !userId || !messages || messages.length === 0) return;
+  if (!accessToken || !userId || !messages || messages.length === 0)
+    return false;
 
   const headers = {
     "Content-Type": "application/json",
     Authorization: `Bearer ${accessToken}`,
   };
 
+  // 1. 優先使用免費 Reply API (不計入每月 200 則額度)
   if (
     replyState &&
     replyState.token &&
@@ -129,17 +142,24 @@ async function sendLineMessages(userId, messages, replyState = null) {
           messages: messages.slice(0, 5),
         }),
       });
-      if (res.ok) return;
+      if (res.ok) return true;
       const errText = await res.text();
-      logger.warn("LineBot", `Reply API 失敗，自動降級為 Push API: ${errText}`);
+      logger.warn("LineBot", `Reply API 失敗: ${errText}`);
     } catch (err) {
-      logger.warn(
-        "LineBot",
-        `Reply API 異常，自動降級為 Push API: ${err.message}`,
-      );
+      logger.warn("LineBot", `Reply API 異常: ${err.message}`);
     }
   }
 
+  // 2. 省額度防護：若已開啟 LINE_REPLY_ONLY_MODE，直接阻截 Push API 以保護 200 則月度額度
+  if (isReplyOnlyMode()) {
+    logger.info(
+      "LineBot",
+      `🛡️ [省額度模式] 已攔截 Line Push API [User:${userId}]，零消耗月度額度。`,
+    );
+    return false;
+  }
+
+  // 3. 非省額度模式下才使用 Push API
   try {
     const res = await fetch("https://api.line.me/v2/bot/message/push", {
       method: "POST",
@@ -152,13 +172,27 @@ async function sendLineMessages(userId, messages, replyState = null) {
     if (!res.ok) {
       const errText = await res.text();
       logger.error("LineBot", `Push API 發送失敗 [User:${userId}]: ${errText}`);
+      return false;
     }
+    return true;
   } catch (err) {
     logger.error("LineBot", `Push API 網絡異常 [User:${userId}]`, err);
+    return false;
   }
 }
 
+/**
+ * 主動推播通知給 Line 管理員 (省額度模式下自動跳過，避免扣減 200 次額度)
+ */
 async function pushToLineAdmins(text) {
+  if (isReplyOnlyMode()) {
+    logger.info(
+      "LineBot",
+      "🛡️ [省額度模式] 跳過主動推播至 Line 管理員 (已由 Telegram 接收)。",
+    );
+    return;
+  }
+
   const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
   if (!accessToken) return;
 
@@ -226,7 +260,28 @@ function createLineBotAdapter(tgBot, replyState) {
       msgs.push({ type: "text", text: stripMarkdown(options.caption) });
     }
 
-    await sendLineMessages(chatId, msgs, replyState);
+    const sent = await sendLineMessages(chatId, msgs, replyState);
+
+    // 若因省額度模式未能透過 Line Push 傳送圖片，自動將圖片轉發至 Telegram 白名單用戶
+    if (
+      !sent &&
+      isReplyOnlyMode() &&
+      typeof tgBot.broadcastToAllowedTelegramUsers === "function" &&
+      fs.existsSync(tmpImg)
+    ) {
+      const allowedTgIds = (process.env.ALLOWED_TELEGRAM_IDS || "")
+        .split(",")
+        .map((id) => Number(id.trim()))
+        .filter((id) => !isNaN(id) && id > 0);
+
+      for (const tgId of allowedTgIds) {
+        tgBot
+          .sendPhoto(tgId, tmpImg, {
+            caption: `📸 [Line 請求轉發] ${stripMarkdown(options.caption || "CCTV 截圖")}`,
+          })
+          .catch(() => {});
+      }
+    }
   };
 
   adapter.sendVoice = async function (chatId, voicePath, options = {}) {
@@ -255,7 +310,23 @@ function createLineBotAdapter(tgBot, replyState) {
       msgs.push({ type: "text", text: stripMarkdown(options.caption) });
     }
 
-    await sendLineMessages(chatId, msgs, replyState);
+    const sent = await sendLineMessages(chatId, msgs, replyState);
+
+    // 若因省額度模式攔截了 60 秒後的 Line Push 語音檔，自動將語音檔轉發至 Telegram 白名單用戶
+    if (!sent && isReplyOnlyMode() && fs.existsSync(tmpAudio)) {
+      const allowedTgIds = (process.env.ALLOWED_TELEGRAM_IDS || "")
+        .split(",")
+        .map((id) => Number(id.trim()))
+        .filter((id) => !isNaN(id) && id > 0);
+
+      for (const tgId of allowedTgIds) {
+        tgBot
+          .sendVoice(tgId, tmpAudio, {
+            caption: `🎙️ [Line 請求轉發] ${stripMarkdown(options.caption || "現場環境錄音")}`,
+          })
+          .catch(() => {});
+      }
+    }
   };
 
   adapter.downloadFile = async function (lineMessageId, destDir) {
@@ -470,15 +541,11 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
     }
 
     if (/^\/(richmenu|menu)$/i.test(text)) {
-      await lineAdapter.safeSendMessage(
-        userId,
-        "🎨 正在生成並強制綁定最新六宮格圖文選單 (SAY / CCTV / DEVICES / RECORD / REPEAT / HELP)...",
-      );
       try {
         const menuId = await lineRichMenu.rebuildRichMenu(userId);
         await lineAdapter.safeSendMessage(
           userId,
-          `✅ Line 圖文選單已更新並綁定完成！\n(Menu ID: ${menuId})\n\n💡 請按左上角「<」退出此聊天室再重新進入，底部就會即時彈出最新選單！`,
+          `✅ Line 六宮格圖文選單已更新並綁定完成！\n(Menu ID: ${menuId})\n\n💡 請退出聊天室再重新進入即可見到最新選單。`,
         );
       } catch (err) {
         logger.error("LineRichMenu", "重建 Rich Menu 失敗", err);
@@ -523,6 +590,7 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
 }
 
 function startLineServer(tgBot, loadedSkills) {
+  globalTgBotRef = tgBot;
   const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
   const channelSecret = process.env.LINE_CHANNEL_SECRET;
 
@@ -553,7 +621,11 @@ function startLineServer(tgBot, loadedSkills) {
     if (req.method === "GET" && req.url === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
       return res.end(
-        JSON.stringify({ status: "ok", service: "LuckyFamily Line Bot" }),
+        JSON.stringify({
+          status: "ok",
+          service: "LuckyFamily Line Bot",
+          replyOnlyMode: isReplyOnlyMode(),
+        }),
       );
     }
 
@@ -599,9 +671,12 @@ function startLineServer(tgBot, loadedSkills) {
   });
 
   server.listen(port, () => {
+    const modeLabel = isReplyOnlyMode()
+      ? "🛡️ 省額度模式 (0 Push 消耗)"
+      : "標準雙向推播模式";
     logger.info(
       "LineBot",
-      `🟢 Line Bot Webhook Server 已成功啟動於 Port ${port} (路徑: /line/webhook)`,
+      `🟢 Line Bot Webhook Server 已啟動於 Port ${port} [${modeLabel}]`,
     );
     lineRichMenu.setupDefaultRichMenu();
   });
