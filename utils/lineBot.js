@@ -17,6 +17,10 @@ function stripMarkdown(text) {
     .replace(/`{1,3}([\s\S]*?)`{1,3}/g, "$1");
 }
 
+/**
+ * 將 Telegram Inline Keyboard 轉換為 Line Quick Reply 按鈕
+ * 同時支援 callback_data (postback) 與 direct_cmd (直接發送指令)
+ */
 function convertKeyboardToQuickReply(replyMarkup) {
   if (!replyMarkup || !Array.isArray(replyMarkup.inline_keyboard))
     return undefined;
@@ -24,7 +28,18 @@ function convertKeyboardToQuickReply(replyMarkup) {
   const items = [];
   replyMarkup.inline_keyboard.forEach((row) => {
     row.forEach((btn) => {
-      if (btn.text && btn.callback_data && items.length < 13) {
+      if (items.length >= 13) return; // Line Quick Reply 上限 13 個按鈕
+
+      if (btn.text && btn.direct_cmd) {
+        items.push({
+          type: "action",
+          action: {
+            type: "message",
+            label: btn.text.substring(0, 20),
+            text: btn.direct_cmd,
+          },
+        });
+      } else if (btn.text && btn.callback_data) {
         items.push({
           type: "action",
           action: {
@@ -269,6 +284,51 @@ function createLineBotAdapter(tgBot, replyState) {
   return adapter;
 }
 
+/**
+ * 動態建立所有指令的 Quick Reply 互動按鈕選單 (供 /help 呼叫，與 /device、/cctv 體驗一致)
+ */
+function buildAllCommandsKeyboard(loadedSkills) {
+  const cmdLabels = {
+    say: "🗣️ /say 廣播",
+    repeat: "🔄 /repeat 重播",
+    cctv: "📹 /cctv 鏡頭",
+    device: "🔌 /device 裝置",
+    record: "🎙️ /record 錄音",
+    calendar: "📅 /calendar 行事曆",
+    chime: "🔔 /chime 門鈴",
+    google: "🏠 /google 助理",
+    print: "🖨️ /print 列印",
+    system: "💻 /system 狀態",
+    logs: "📜 /logs 日誌",
+    stop: "🛑 /stop 中斷",
+    richmenu: "🎨 /richmenu 選單",
+  };
+
+  const buttons = [];
+  const seen = new Set();
+
+  loadedSkills.forEach((skill) => {
+    if (!Array.isArray(skill.commands)) return;
+    skill.commands.forEach((c) => {
+      const baseCmd = c.cmd.split(" ")[0].toLowerCase();
+      if (!seen.has(baseCmd) && cmdLabels[baseCmd]) {
+        seen.add(baseCmd);
+        buttons.push([
+          {
+            text: cmdLabels[baseCmd],
+            direct_cmd: `/${baseCmd}`,
+          },
+        ]);
+      }
+    });
+  });
+
+  // 加上系統內建刷新選單按鈕
+  buttons.push([{ text: cmdLabels.richmenu, direct_cmd: "/richmenu" }]);
+
+  return { inline_keyboard: buttons };
+}
+
 async function handleLineEvent(event, tgBot, loadedSkills) {
   const userId =
     event.source &&
@@ -344,6 +404,12 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
       const actionKey = data.replace("dev_", "");
       const deviceModule = require("../skills/device");
       deviceModule.handleDeviceCallback(lineAdapter, fakeQuery, actionKey);
+    } else if (data.startsWith("cmd_")) {
+      // 支援從 Inline Button 觸發對應指令
+      const targetCmd = data.replace("cmd_", "");
+      event.type = "message";
+      event.message = { type: "text", text: `/${targetCmd}` };
+      return handleLineEvent(event, tgBot, loadedSkills);
     }
     return;
   }
@@ -384,17 +450,16 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
       return;
     }
 
-    // 手動強制重新生成並部署 Rich Menu 指令
     if (/^\/(richmenu|menu)$/i.test(text)) {
       await lineAdapter.safeSendMessage(
         userId,
-        "🎨 正在生成並強制綁定 Line 圖文選單 (Rich Menu)，請稍候...",
+        "🎨 正在生成並強制綁定最新六宮格圖文選單 (SAY / CCTV / DEVICES / RECORD / REPEAT / HELP)...",
       );
       try {
         const menuId = await lineRichMenu.rebuildRichMenu(userId);
         await lineAdapter.safeSendMessage(
           userId,
-          `✅ Line 圖文選單已建立並直接綁定到你的帳號！\n(Menu ID: ${menuId})\n\n💡 請按左上角「<」退出此聊天室再重新進入，底部就會即時彈出六宮格選單！`,
+          `✅ Line 圖文選單已更新並綁定完成！\n(Menu ID: ${menuId})\n\n💡 請按左上角「<」退出此聊天室再重新進入，底部就會即時彈出最新選單！`,
         );
       } catch (err) {
         logger.error("LineRichMenu", "重建 Rich Menu 失敗", err);
@@ -407,7 +472,7 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
     }
 
     if (/^\/(start|help)$/i.test(text)) {
-      let helpMsg = `🏠 Mac Studio 家居遙控系統 (Line 雙通道版)\n\n你的 Line ID: ${userId}\n\n可用指令：\n\n`;
+      let helpMsg = `🏠 Mac Studio 家居遙控系統\n\n👇 請直接點擊下方按鈕選擇指令：\n\n`;
       loadedSkills.forEach((skill) => {
         helpMsg += `【${skill.description || skill.name}】\n`;
         skill.commands.forEach((c) => {
@@ -415,8 +480,11 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
         });
         helpMsg += `\n`;
       });
-      helpMsg += `🎨 輸入 /richmenu 可重新整理底部圖文選單`;
-      await lineAdapter.safeSendMessage(userId, helpMsg.trim());
+
+      const keyboardMarkup = buildAllCommandsKeyboard(loadedSkills);
+      await lineAdapter.safeSendMessage(userId, helpMsg.trim(), {
+        reply_markup: keyboardMarkup,
+      });
       return;
     }
 
@@ -516,7 +584,6 @@ function startLineServer(tgBot, loadedSkills) {
       "LineBot",
       `🟢 Line Bot Webhook Server 已成功啟動於 Port ${port} (路徑: /line/webhook)`,
     );
-    // 啟動後自動檢查並部署預設圖文選單 (Rich Menu)
     lineRichMenu.setupDefaultRichMenu();
   });
 }

@@ -19,7 +19,6 @@ if (!token) {
 const bot = new TelegramBot(token, { polling: true });
 const loadedSkills = [];
 
-// ⚠️ 全局防護：捕獲未處理例外與 Rejection，防止 PM2 進程崩潰
 process.on("uncaughtException", (err) => {
   logger.error("System", "未捕獲的例外 (uncaughtException)", err);
 });
@@ -28,12 +27,8 @@ process.on("unhandledRejection", (reason) => {
   logger.error("System", "未處理的 Rejection (unhandledRejection)", reason);
 });
 
-/**
- * 🛡️ 安全發送訊息方法 (若 Markdown 解析失敗，自動降級為純文字發送，防止 400 錯誤導致 PM2 崩潰)
- */
 bot.safeSendMessage = async function (chatId, text, options = {}) {
   try {
-    // 若為主動行事曆提醒，同步鏡像推播至 Line 管理員
     if (typeof text === "string" && text.includes("Mac 行事曆智能時間提示")) {
       lineBot.pushToLineAdmins(text).catch(() => {});
     }
@@ -53,7 +48,6 @@ bot.safeSendMessage = async function (chatId, text, options = {}) {
   }
 };
 
-// 全局活躍任務註冊表
 bot.activeTasksMap = new Map();
 
 bot.registerActiveTask = function (chatId, taskId, cancelHandler) {
@@ -109,7 +103,6 @@ function loadSkills() {
     fs.mkdirSync(skillsDir);
   }
 
-  // ⚠️ 關鍵修復：過濾掉 *Worker.js 背景線程檔案，避免主線程誤當成 Skill 載入導致 workerData is null 報錯
   const files = fs
     .readdirSync(skillsDir)
     .filter((f) => f.endsWith(".js") && !f.endsWith("Worker.js"));
@@ -179,10 +172,8 @@ function loadSkills() {
 
 loadSkills();
 
-// 啟動 Line Bot 雙通道服務
 lineBot.startLineServer(bot, loadedSkills);
 
-// 監聽 Inline Keyboard 按鈕點擊
 bot.on("callback_query", (query) => {
   const chatId = query.message.chat.id;
   const data = query.data;
@@ -207,23 +198,65 @@ bot.on("callback_query", (query) => {
       logger.error("Device", "觸發裝置控制失敗", err);
       bot.safeSendMessage(chatId, `❌ 執行裝置控制失敗: ${err.message}`);
     }
+  } else if (data.startsWith("cmd_")) {
+    const targetCmd = data.replace("cmd_", "");
+    bot.answerCallbackQuery(query.id, { text: `執行 /${targetCmd}...` });
+
+    const fakeMsg = {
+      chat: { id: chatId },
+      from: query.from,
+      text: `/${targetCmd}`,
+    };
+
+    for (const skill of loadedSkills) {
+      if (!Array.isArray(skill.commands)) continue;
+      for (const cmdObj of skill.commands) {
+        const pattern =
+          cmdObj.regex || new RegExp(`^\\/${cmdObj.cmd}(?:\\s+.*)?$`);
+        const match = fakeMsg.text.match(pattern);
+        if (match) {
+          cmdObj.handler(bot, fakeMsg, match);
+          return;
+        }
+      }
+    }
   }
 });
 
 bot.onText(/\/start|\/help/, (msg) => {
   if (!isAuthorized(msg)) return;
 
-  let helpMsg = `🏠 *Mac Studio 家居遙控系統*\n\n歡迎，${msg.from.first_name}！可用指令：\n\n`;
+  let helpMsg = `🏠 *Mac Studio 家居遙控系統*\n\n歡迎，${msg.from.first_name}！請直接點擊下方按鈕或輸入指令：\n\n`;
+
+  const cmdButtons = [];
+  const seen = new Set();
 
   loadedSkills.forEach((skill) => {
     helpMsg += `*【${skill.description || skill.name}】*\n`;
     skill.commands.forEach((c) => {
       helpMsg += `🔹 /${c.cmd} - ${c.desc}\n`;
+      const baseCmd = c.cmd.split(" ")[0].toLowerCase();
+      if (!seen.has(baseCmd)) {
+        seen.add(baseCmd);
+        cmdButtons.push({
+          text: `/${baseCmd}`,
+          callback_data: `cmd_${baseCmd}`,
+        });
+      }
     });
     helpMsg += `\n`;
   });
 
-  bot.safeSendMessage(msg.chat.id, helpMsg.trim(), { parse_mode: "Markdown" });
+  // 將按鈕排成每行 3 個的 Inline Keyboard
+  const inlineKeyboard = [];
+  for (let i = 0; i < cmdButtons.length; i += 3) {
+    inlineKeyboard.push(cmdButtons.slice(i, i + 3));
+  }
+
+  bot.safeSendMessage(msg.chat.id, helpMsg.trim(), {
+    parse_mode: "Markdown",
+    reply_markup: { inline_keyboard: inlineKeyboard },
+  });
 });
 
 bot.on("polling_error", (error) => {
