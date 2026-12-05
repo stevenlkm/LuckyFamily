@@ -25,7 +25,7 @@ function extractSenderMeta(msg) {
 }
 
 /**
- * 核心廣播功能 (播報成功後向所有 ALLOWED_TELEGRAM_IDS 彙報，並將發送者資訊傳遞給後續 AI 分析)
+ * 核心廣播功能 (播報成功後向其他 ALLOWED_TELEGRAM_IDS 彙報，並將發送者資訊傳遞給後續 AI 分析)
  */
 function broadcastText(bot, msg, textToSay) {
   const chatId = msg.chat.id;
@@ -47,7 +47,7 @@ function broadcastText(bot, msg, textToSay) {
       `🔊 已在 Mac Studio 廣播 (${langLabel}): "${textToSay}"`,
     );
 
-    // 2. 向所有 ALLOWED_TELEGRAM_IDS 彙報誰在哪個平台講了什麼
+    // 2. 向其他 ALLOWED_TELEGRAM_IDS 彙報誰在哪個平台講了什麼 (若原發送者在 Telegram 則自動排除本人)
     if (typeof bot.broadcastToAllowedTelegramUsers === "function") {
       const auditReport =
         `📢 *語音廣播系統通知 (/say)*\n` +
@@ -55,16 +55,19 @@ function broadcastText(bot, msg, textToSay) {
         `• *發送用戶*：${senderMeta.displayName} (\`${senderMeta.userId}\`)\n` +
         `• *廣播內容*：「${textToSay}」`;
 
+      const excludeId = senderMeta.platform === "Telegram" ? chatId : null;
       bot
-        .broadcastToAllowedTelegramUsers(auditReport, {
-          parse_mode: "Markdown",
-        })
+        .broadcastToAllowedTelegramUsers(
+          auditReport,
+          { parse_mode: "Markdown" },
+          excludeId,
+        )
         .catch((err) => {
           logger.error("TtsSkill", "發送 /say 審計通知至白名單用戶失敗", err);
         });
     }
 
-    // 3. 非同步獨立連動現場錄音與 AI 分析，並帶入 senderMeta 供 AI 分析完成後一併轉發給所有白名單用戶
+    // 3. 非同步獨立連動現場錄音與 AI 分析，並帶入 senderMeta 供 AI 分析完成後一併轉發給其他白名單用戶
     recordSkill
       .startRecordTask(bot, msg, 60, textToSay, senderMeta)
       .catch((err) => {
