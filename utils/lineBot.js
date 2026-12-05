@@ -385,16 +385,16 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
     }
 
     // 手動強制重新生成並部署 Rich Menu 指令
-    if (/^\/richmenu$/i.test(text)) {
+    if (/^\/(richmenu|menu)$/i.test(text)) {
       await lineAdapter.safeSendMessage(
         userId,
-        "🎨 正在重新生成並部署 Line 圖文選單 (Rich Menu)，請稍候...",
+        "🎨 正在生成並強制綁定 Line 圖文選單 (Rich Menu)，請稍候...",
       );
       try {
-        const menuId = await lineRichMenu.rebuildRichMenu();
+        const menuId = await lineRichMenu.rebuildRichMenu(userId);
         await lineAdapter.safeSendMessage(
           userId,
-          `✅ Line 圖文選單已更新完成！\n(Menu ID: ${menuId})\n💡 如手機未即時顯示，請退出聊天室再重新進入即可見到。`,
+          `✅ Line 圖文選單已建立並直接綁定到你的帳號！\n(Menu ID: ${menuId})\n\n💡 請按左上角「<」退出此聊天室再重新進入，底部就會即時彈出六宮格選單！`,
         );
       } catch (err) {
         logger.error("LineRichMenu", "重建 Rich Menu 失敗", err);
