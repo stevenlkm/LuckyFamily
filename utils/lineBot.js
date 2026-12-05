@@ -4,6 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const logger = require("./logger");
+const lineRichMenu = require("./lineRichMenu");
 
 const tempMediaStore = new Map();
 const pendingReplyMap = new Map();
@@ -274,7 +275,6 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
     (event.source.userId || event.source.groupId || event.source.roomId);
   if (!userId) return;
 
-  // ⚠️ 關鍵優化：任何 Line 事件進來都即時紀錄 Line User ID 至 app.log，方便用戶直接複製貼入 .env
   logger.info(
     "LineBot",
     `📥 收到 Line 事件 (${event.type}) | 你的 Line User ID: ${userId}`,
@@ -295,14 +295,13 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
     used: false,
   };
 
-  // 加入好友 (Follow) 事件時直接回覆 User ID
   if (event.type === "follow") {
     await sendLineMessages(
       userId,
       [
         {
           type: "text",
-          text: `👋 歡迎使用 Lucky Family Agent！\n\n你的專屬 Line User ID 為：\n${userId}\n\n請將此 ID 貼入 Mac Studio 的 .env (ALLOWED_LINE_IDS 與 ADMIN_LINE_IDS) 即可啟用完整控制權限！`,
+          text: `👋 歡迎使用 Lucky Family Agent！\n\n你的專屬 Line User ID 為：\n${userId}\n\n請點擊下方「🏠 家居遙控選單」即可一鍵控制所有家居設備！`,
         },
       ],
       replyState,
@@ -310,7 +309,6 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
     return;
   }
 
-  // 白名單權限驗證
   if (allowedLineIds.length > 0 && !allowedLineIds.includes(userId)) {
     logger.warn("LineAuth", `拒絕存取未授權 Line 用戶 - UserID: ${userId}`);
     await sendLineMessages(
@@ -378,12 +376,33 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
 
     if (msgType !== "text") return;
 
-    // 內建 /myid 指令：方便隨時查詢自己的 Line User ID
     if (/^\/myid$/i.test(text)) {
       await lineAdapter.safeSendMessage(
         userId,
         `🆔 你的 Line User ID：\n${userId}`,
       );
+      return;
+    }
+
+    // 手動強制重新生成並部署 Rich Menu 指令
+    if (/^\/richmenu$/i.test(text)) {
+      await lineAdapter.safeSendMessage(
+        userId,
+        "🎨 正在重新生成並部署 Line 圖文選單 (Rich Menu)，請稍候...",
+      );
+      try {
+        const menuId = await lineRichMenu.rebuildRichMenu();
+        await lineAdapter.safeSendMessage(
+          userId,
+          `✅ Line 圖文選單已更新完成！\n(Menu ID: ${menuId})\n💡 如手機未即時顯示，請退出聊天室再重新進入即可見到。`,
+        );
+      } catch (err) {
+        logger.error("LineRichMenu", "重建 Rich Menu 失敗", err);
+        await lineAdapter.safeSendMessage(
+          userId,
+          `❌ 更新圖文選單失敗: ${err.message}`,
+        );
+      }
       return;
     }
 
@@ -396,6 +415,7 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
         });
         helpMsg += `\n`;
       });
+      helpMsg += `🎨 輸入 /richmenu 可重新整理底部圖文選單`;
       await lineAdapter.safeSendMessage(userId, helpMsg.trim());
       return;
     }
@@ -496,6 +516,8 @@ function startLineServer(tgBot, loadedSkills) {
       "LineBot",
       `🟢 Line Bot Webhook Server 已成功啟動於 Port ${port} (路徑: /line/webhook)`,
     );
+    // 啟動後自動檢查並部署預設圖文選單 (Rich Menu)
+    lineRichMenu.setupDefaultRichMenu();
   });
 }
 
