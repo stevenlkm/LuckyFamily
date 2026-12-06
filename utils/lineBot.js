@@ -10,14 +10,31 @@ const tempMediaStore = new Map();
 const pendingReplyMap = new Map();
 const lineProfileCache = new Map();
 
-// 保留全域 Telegram Bot 參考，供省額度模式自動轉發後續媒體與報告
-let globalTgBotRef = null;
+// 個人化 Rich Menu 5步設定精靈狀態表: Map<userId, { step: number, selected: string[] }>
+const menuWizardMap = new Map();
 
-/**
- * 檢查是否啟用省額度模式 (預設開啟 true，避免用爆每月 200 則 Push 額度)
- */
 function isReplyOnlyMode() {
   return (process.env.LINE_REPLY_ONLY_MODE || "true").toLowerCase() === "true";
+}
+
+/**
+ * 🛡️ 過渡狀態訊息過濾器：
+ * 攔截「正在抓取...」、「正在執行...」等無意義過渡提示，避免消耗一次性 replyToken，
+ * 讓珍貴的免費 Reply API 留給最終 CCTV 圖片或結果直接回傳！
+ */
+function isTransientStatusMessage(text) {
+  if (!text) return false;
+  const transientPrefixes = [
+    "📸 正在抓取",
+    "⏳ 正在擷取",
+    "🔄 正在重複廣播",
+    "🤖 正在執行 Ollama",
+    "📅 正在讀取 Mac 行事曆",
+    "🤖 已讀取到",
+    "📤 錄音完成，正在傳送語音訊息",
+    "🖨️ 正在發送列印任務",
+  ];
+  return transientPrefixes.some((prefix) => text.trim().startsWith(prefix));
 }
 
 async function getLineUserDisplayName(userId) {
@@ -111,10 +128,6 @@ setInterval(() => {
   }
 }, 60 * 1000);
 
-/**
- * 呼叫 Line Messaging API 發送訊息
- * ⚠️ 當 LINE_REPLY_ONLY_MODE=true 時，嚴格只使用免費 Reply API，絕不呼叫會扣減 200 次額度的 Push API
- */
 async function sendLineMessages(userId, messages, replyState = null) {
   const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
   if (!accessToken || !userId || !messages || messages.length === 0)
@@ -125,12 +138,11 @@ async function sendLineMessages(userId, messages, replyState = null) {
     Authorization: `Bearer ${accessToken}`,
   };
 
-  // 1. 優先使用免費 Reply API (不計入每月 200 則額度)
   if (
     replyState &&
     replyState.token &&
     !replyState.used &&
-    Date.now() - replyState.timestamp < 45000
+    Date.now() - replyState.timestamp < 55000
   ) {
     replyState.used = true;
     try {
@@ -150,7 +162,6 @@ async function sendLineMessages(userId, messages, replyState = null) {
     }
   }
 
-  // 2. 省額度防護：若已開啟 LINE_REPLY_ONLY_MODE，直接阻截 Push API 以保護 200 則月度額度
   if (isReplyOnlyMode()) {
     logger.info(
       "LineBot",
@@ -159,7 +170,6 @@ async function sendLineMessages(userId, messages, replyState = null) {
     return false;
   }
 
-  // 3. 非省額度模式下才使用 Push API
   try {
     const res = await fetch("https://api.line.me/v2/bot/message/push", {
       method: "POST",
@@ -181,9 +191,6 @@ async function sendLineMessages(userId, messages, replyState = null) {
   }
 }
 
-/**
- * 主動推播通知給 Line 管理員 (省額度模式下自動跳過，避免扣減 200 次額度)
- */
 async function pushToLineAdmins(text) {
   if (isReplyOnlyMode()) {
     logger.info(
@@ -216,6 +223,13 @@ function createLineBotAdapter(tgBot, replyState) {
 
   adapter.safeSendMessage = async function (chatId, text, options = {}) {
     const cleanText = stripMarkdown(text);
+
+    // ⚠️ 關鍵優化：靜默跳過中間過渡提示，保留唯一 replyToken 給真正的圖片/結果！
+    if (isTransientStatusMessage(cleanText)) {
+      logger.info("LineBot", `⏭️ [跳過過渡提示保留 Reply Quota]: ${cleanText}`);
+      return { message_id: `line_skip_${Date.now()}`, chat: { id: chatId } };
+    }
+
     const quickReply = convertKeyboardToQuickReply(options.reply_markup);
     const msgPayload = { type: "text", text: cleanText };
     if (quickReply) msgPayload.quickReply = quickReply;
@@ -260,15 +274,10 @@ function createLineBotAdapter(tgBot, replyState) {
       msgs.push({ type: "text", text: stripMarkdown(options.caption) });
     }
 
+    // 圖片 + Caption 打包在同一個 Reply Request 免費送出！
     const sent = await sendLineMessages(chatId, msgs, replyState);
 
-    // 若因省額度模式未能透過 Line Push 傳送圖片，自動將圖片轉發至 Telegram 白名單用戶
-    if (
-      !sent &&
-      isReplyOnlyMode() &&
-      typeof tgBot.broadcastToAllowedTelegramUsers === "function" &&
-      fs.existsSync(tmpImg)
-    ) {
+    if (!sent && isReplyOnlyMode() && fs.existsSync(tmpImg)) {
       const allowedTgIds = (process.env.ALLOWED_TELEGRAM_IDS || "")
         .split(",")
         .map((id) => Number(id.trim()))
@@ -312,7 +321,6 @@ function createLineBotAdapter(tgBot, replyState) {
 
     const sent = await sendLineMessages(chatId, msgs, replyState);
 
-    // 若因省額度模式攔截了 60 秒後的 Line Push 語音檔，自動將語音檔轉發至 Telegram 白名單用戶
     if (!sent && isReplyOnlyMode() && fs.existsSync(tmpAudio)) {
       const allowedTgIds = (process.env.ALLOWED_TELEGRAM_IDS || "")
         .split(",")
@@ -355,13 +363,8 @@ function createLineBotAdapter(tgBot, replyState) {
   };
 
   adapter.answerCallbackQuery = async function (queryId, options = {}) {
-    if (options.text) {
-      await sendLineMessages(
-        replyState.userId,
-        [{ type: "text", text: `⏳ ${options.text}` }],
-        replyState,
-      );
-    }
+    // 靜默吞掉 callbackQuery 過渡通知，保留 replyToken 給後續真實圖片/開關結果！
+    return;
   };
 
   adapter.onReplyToMessage = function (chatId, msgId, listener) {
@@ -377,7 +380,10 @@ function createLineBotAdapter(tgBot, replyState) {
   return adapter;
 }
 
-function buildAllCommandsKeyboard(loadedSkills) {
+/**
+ * 取得所有可用指令清單 (支援排除已選指令，供 /help 與 /setmenu 共用)
+ */
+function getAvailableCommandItems(loadedSkills, excludeCmds = []) {
   const cmdLabels = {
     say: "🗣️ /say 廣播",
     repeat: "🔄 /repeat 重播",
@@ -391,31 +397,95 @@ function buildAllCommandsKeyboard(loadedSkills) {
     system: "💻 /system 狀態",
     logs: "📜 /logs 日誌",
     stop: "🛑 /stop 中斷",
-    richmenu: "🎨 /richmenu 選單",
+    setmenu: "🎨 /setmenu 自訂選單",
   };
 
-  const buttons = [];
+  const excludeSet = new Set(
+    excludeCmds.map((c) => c.replace(/^\//, "").toLowerCase()),
+  );
+  const items = [];
   const seen = new Set();
 
   loadedSkills.forEach((skill) => {
     if (!Array.isArray(skill.commands)) return;
     skill.commands.forEach((c) => {
       const baseCmd = c.cmd.split(" ")[0].toLowerCase();
-      if (!seen.has(baseCmd) && cmdLabels[baseCmd]) {
+      if (
+        !seen.has(baseCmd) &&
+        !excludeSet.has(baseCmd) &&
+        cmdLabels[baseCmd]
+      ) {
         seen.add(baseCmd);
-        buttons.push([
-          {
-            text: cmdLabels[baseCmd],
-            direct_cmd: `/${baseCmd}`,
-          },
-        ]);
+        items.push({
+          cmd: baseCmd,
+          label: cmdLabels[baseCmd],
+          desc: stripMarkdown(c.desc),
+        });
       }
     });
   });
 
-  buttons.push([{ text: cmdLabels.richmenu, direct_cmd: "/richmenu" }]);
+  if (!excludeSet.has("setmenu") && !seen.has("setmenu")) {
+    items.push({
+      cmd: "setmenu",
+      label: cmdLabels.setmenu,
+      desc: "自訂個人專屬六宮格選單 (第1至5格)",
+    });
+  }
 
+  return items;
+}
+
+function buildAllCommandsKeyboard(loadedSkills, excludeCmds = []) {
+  const items = getAvailableCommandItems(loadedSkills, excludeCmds);
+  const buttons = items.map((it) => [
+    {
+      text: it.label,
+      direct_cmd: `/${it.cmd}`,
+    },
+  ]);
   return { inline_keyboard: buttons };
+}
+
+/**
+ * 發送 /setmenu 當前步驟的選擇列表 (自動排除已選過的指令)
+ */
+async function sendSetMenuStepPrompt(
+  lineAdapter,
+  userId,
+  loadedSkills,
+  stepNum,
+  selectedCmds,
+) {
+  const positionNames = [
+    "左上 (第 1 格)",
+    "中上 (第 2 格)",
+    "右上 (第 3 格)",
+    "左下 (第 4 格)",
+    "中下 (第 5 格)",
+  ];
+  const posLabel = positionNames[stepNum - 1] || `第 ${stepNum} 格`;
+
+  // 排除已選指令及 setmenu 本身
+  const excludeList = [...selectedCmds, "setmenu"];
+  const availableItems = getAvailableCommandItems(loadedSkills, excludeList);
+
+  let promptText = `🎨 自訂個人六宮格選單 (${stepNum} / 5)\n`;
+  promptText += `📌 第 6 格 (右下) 固定為：HELP (/help)\n`;
+  if (selectedCmds.length > 0) {
+    promptText += `✅ 已選擇：${selectedCmds.map((c) => `/${c}`).join(" → ")}\n`;
+  }
+  promptText += `\n👇 請選擇【${posLabel}】要放置的指令（可直接點擊下方按鈕或輸入指令）：\n\n`;
+
+  availableItems.forEach((it) => {
+    promptText += `🔹 /${it.cmd} - ${it.desc}\n`;
+  });
+  promptText += `\n(輸入 /cancel 可隨時取消設定)`;
+
+  const keyboardMarkup = buildAllCommandsKeyboard(loadedSkills, excludeList);
+  await lineAdapter.safeSendMessage(userId, promptText.trim(), {
+    reply_markup: keyboardMarkup,
+  });
 }
 
 async function handleLineEvent(event, tgBot, loadedSkills) {
@@ -523,6 +593,74 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
       };
     }
 
+    // 1. 優先檢查是否處於 /setmenu 5步設定精靈狀態
+    if (msgType === "text" && menuWizardMap.has(userId)) {
+      if (/^\/(cancel|stop)$/i.test(text)) {
+        menuWizardMap.delete(userId);
+        await lineAdapter.safeSendMessage(
+          userId,
+          "🛑 已取消個人化六宮格選單設定。",
+        );
+        return;
+      }
+
+      const wizard = menuWizardMap.get(userId);
+      const chosenCmd = text.replace(/^\//, "").split(/\s+/)[0].toLowerCase();
+      const validPool = getAvailableCommandItems(loadedSkills, [
+        ...wizard.selected,
+        "setmenu",
+      ]).map((i) => i.cmd);
+
+      if (!validPool.includes(chosenCmd)) {
+        await lineAdapter.safeSendMessage(
+          userId,
+          `⚠️ 無效或重複的指令「${text}」，請從下方列表中選擇尚未使用的指令（或輸入 /cancel 取消）：`,
+          {
+            reply_markup: buildAllCommandsKeyboard(loadedSkills, [
+              ...wizard.selected,
+              "setmenu",
+            ]),
+          },
+        );
+        return;
+      }
+
+      wizard.selected.push(chosenCmd);
+
+      if (wizard.selected.length < 5) {
+        await sendSetMenuStepPrompt(
+          lineAdapter,
+          userId,
+          loadedSkills,
+          wizard.selected.length + 1,
+          wizard.selected,
+        );
+      } else {
+        menuWizardMap.delete(userId);
+        try {
+          const menuId = await lineRichMenu.buildUserCustomRichMenu(
+            userId,
+            wizard.selected,
+          );
+          const finalSix = [...wizard.selected, "help"]
+            .map((c) => `/${c}`)
+            .join(" | ");
+          await lineAdapter.safeSendMessage(
+            userId,
+            `🎉 你的專屬個人化六宮格選單已建立並綁定成功！\n\n📋 選單配置：\n${finalSix}\n(Menu ID: ${menuId})\n\n💡 請按左上角「<」退出此聊天室再重新進入，底部就會即時顯示你的專屬選單！`,
+          );
+        } catch (err) {
+          logger.error("LineRichMenu", "建立個人化 Rich Menu 失敗", err);
+          await lineAdapter.safeSendMessage(
+            userId,
+            `❌ 建立個人化選單失敗: ${err.message}`,
+          );
+        }
+      }
+      return;
+    }
+
+    // 2. 檢查一般多輪對話等待狀態 (如 /say, /google, /print)
     if (pendingReplyMap.has(userId)) {
       const listener = pendingReplyMap.get(userId);
       pendingReplyMap.delete(userId);
@@ -540,12 +678,20 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
       return;
     }
 
+    // 啟動 5 步個人化選單自訂精靈 (/setmenu)
+    if (/^\/setmenu$/i.test(text)) {
+      menuWizardMap.set(userId, { step: 1, selected: [] });
+      await sendSetMenuStepPrompt(lineAdapter, userId, loadedSkills, 1, []);
+      return;
+    }
+
+    // 強制刷新個人或預設選單 (/richmenu 或 /menu)
     if (/^\/(richmenu|menu)$/i.test(text)) {
       try {
         const menuId = await lineRichMenu.rebuildRichMenu(userId);
         await lineAdapter.safeSendMessage(
           userId,
-          `✅ Line 六宮格圖文選單已更新並綁定完成！\n(Menu ID: ${menuId})\n\n💡 請退出聊天室再重新進入即可見到最新選單。`,
+          `✅ Line 六宮格圖文選單已刷新並綁定完成！\n(Menu ID: ${menuId})\n\n💡 輸入 /setmenu 可自訂個人專屬的 5 個按鈕配置。`,
         );
       } catch (err) {
         logger.error("LineRichMenu", "重建 Rich Menu 失敗", err);
@@ -558,7 +704,7 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
     }
 
     if (/^\/(start|help)$/i.test(text)) {
-      let helpMsg = `🏠 Mac Studio 家居遙控系統\n\n👇 請直接點擊下方按鈕選擇指令：\n\n`;
+      let helpMsg = `🏠 Mac Studio 家居遙控系統\n\n👇 請直接點擊下方按鈕選擇指令（輸入 /setmenu 可自訂底部選單）：\n\n`;
       loadedSkills.forEach((skill) => {
         helpMsg += `【${skill.description || skill.name}】\n`;
         skill.commands.forEach((c) => {
@@ -566,6 +712,7 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
         });
         helpMsg += `\n`;
       });
+      helpMsg += `🔹 /setmenu - 自訂個人專屬六宮格選單 (第1至5格)`;
 
       const keyboardMarkup = buildAllCommandsKeyboard(loadedSkills);
       await lineAdapter.safeSendMessage(userId, helpMsg.trim(), {
@@ -590,7 +737,6 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
 }
 
 function startLineServer(tgBot, loadedSkills) {
-  globalTgBotRef = tgBot;
   const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
   const channelSecret = process.env.LINE_CHANNEL_SECRET;
 

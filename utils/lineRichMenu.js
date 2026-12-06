@@ -1,55 +1,40 @@
 const zlib = require("zlib");
+const fs = require("fs");
+const path = require("path");
 const logger = require("./logger");
 
-const RICH_MENU_NAME = "LuckyFamily_Main_Menu_v3";
+const DEFAULT_MENU_NAME = "LuckyFamily_Default_Menu_v3";
 const MENU_WIDTH = 1200;
 const MENU_HEIGHT = 810;
+const CONFIG_FILE = path.join(__dirname, "..", "config", "line_menus.json");
 
-// 六宮格按鈕定義 (1200 x 810, 2行 x 3列, 每格 400 x 405)
-// 根據高頻使用習慣配置：SAY 取代 CALENDAR，並保留 REPEAT
-const MENU_BUTTONS = [
-  {
-    title: "SAY",
-    sub: "VOICE BROADCAST",
-    icon: "say",
-    command: "/say",
-    bounds: { x: 0, y: 0, width: 400, height: 405 },
-  },
-  {
-    title: "CCTV",
-    sub: "LIVE CAMERAS",
-    icon: "cctv",
-    command: "/cctv",
-    bounds: { x: 400, y: 0, width: 400, height: 405 },
-  },
-  {
-    title: "DEVICES",
-    sub: "SMART HOME",
-    icon: "dev",
-    command: "/device",
-    bounds: { x: 800, y: 0, width: 400, height: 405 },
-  },
-  {
-    title: "RECORD",
-    sub: "60S VOICE AI",
-    icon: "mic",
-    command: "/record",
-    bounds: { x: 0, y: 405, width: 400, height: 405 },
-  },
-  {
-    title: "REPEAT",
-    sub: "REPLAY LAST MSG",
-    icon: "repeat",
-    command: "/repeat",
-    bounds: { x: 400, y: 405, width: 400, height: 405 },
-  },
-  {
-    title: "HELP",
-    sub: "ALL COMMANDS",
-    icon: "help",
-    command: "/help",
-    bounds: { x: 800, y: 405, width: 400, height: 405 },
-  },
+// 所有支援放入 Rich Menu 的指令視覺定義 (標題、副標、圖示代碼)
+const COMMAND_META = {
+  say: { title: "SAY", sub: "VOICE BROADCAST", icon: "say" },
+  repeat: { title: "REPEAT", sub: "REPLAY LAST MSG", icon: "repeat" },
+  cctv: { title: "CCTV", sub: "LIVE CAMERAS", icon: "cctv" },
+  device: { title: "DEVICES", sub: "SMART HOME", icon: "dev" },
+  record: { title: "RECORD", sub: "60S VOICE AI", icon: "mic" },
+  calendar: { title: "CALENDAR", sub: "TODAY SCHEDULE", icon: "cal" },
+  chime: { title: "CHIME", sub: "DOORBELL SOUND", icon: "bell" },
+  google: { title: "GOOGLE", sub: "HEY GOOGLE", icon: "say" },
+  print: { title: "PRINT", sub: "DUPLEX PRINTER", icon: "help" },
+  system: { title: "SYSTEM", sub: "MAC STATUS", icon: "dev" },
+  logs: { title: "LOGS", sub: "SYSTEM LOGS", icon: "help" },
+  stop: { title: "STOP", sub: "CANCEL TASKS", icon: "stop" },
+  setmenu: { title: "SET MENU", sub: "CUSTOMIZE GRID", icon: "dev" },
+  help: { title: "HELP", sub: "ALL COMMANDS", icon: "help" },
+};
+
+const DEFAULT_FIVE_COMMANDS = ["say", "cctv", "device", "record", "repeat"];
+
+const GRID_BOUNDS = [
+  { x: 0, y: 0, width: 400, height: 405 },
+  { x: 400, y: 0, width: 400, height: 405 },
+  { x: 800, y: 0, width: 400, height: 405 },
+  { x: 0, y: 405, width: 400, height: 405 },
+  { x: 400, y: 405, width: 400, height: 405 },
+  { x: 800, y: 405, width: 400, height: 405 }, // 第 6 格固定為 HELP
 ];
 
 // 5x7 像素點陣字庫
@@ -75,22 +60,84 @@ const FONT_5X7 = {
   U: ["10001", "10001", "10001", "10001", "10001", "10001", "01110"],
   V: ["10001", "10001", "10001", "10001", "10001", "01010", "00100"],
   W: ["10001", "10001", "10001", "10101", "10101", "11011", "10001"],
+  X: ["10001", "01010", "00100", "00100", "00100", "01010", "10001"],
   Y: ["10001", "10001", "01010", "00100", "00100", "00100", "00100"],
+  Z: ["11111", "00001", "00010", "00100", "01000", "10000", "11111"],
   0: ["01110", "10011", "10101", "10101", "11001", "10001", "01110"],
+  1: ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+  2: ["01110", "10001", "00001", "00110", "01000", "10000", "11111"],
+  3: ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+  4: ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+  5: ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
   6: ["01110", "10000", "10000", "11110", "10001", "10001", "01110"],
+  7: ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+  8: ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+  9: ["01110", "10001", "10001", "01111", "00001", "00001", "01110"],
+  "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
   " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
 };
+
+function loadUserMenuConfigs() {
+  try {
+    if (fs.existsSync(CONFIG_FILE)) {
+      return JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
+    }
+  } catch (e) {
+    logger.warn("LineRichMenu", `讀取 line_menus.json 失敗: ${e.message}`);
+  }
+  return {};
+}
+
+function saveUserMenuConfig(userId, fiveCommands) {
+  try {
+    const dir = path.dirname(CONFIG_FILE);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const configs = loadUserMenuConfigs();
+    configs[userId] = fiveCommands;
+    fs.writeFileSync(CONFIG_FILE, JSON.stringify(configs, null, 2), "utf8");
+  } catch (e) {
+    logger.error("LineRichMenu", "儲存用戶自訂選單配置失敗", e);
+  }
+}
+
+/**
+ * 根據傳入的 5 個指令 + 固定 HELP，生成六宮格按鈕結構
+ */
+function buildMenuButtonsArray(fiveCommands) {
+  const cleanFive =
+    Array.isArray(fiveCommands) && fiveCommands.length === 5
+      ? fiveCommands
+      : DEFAULT_FIVE_COMMANDS;
+
+  const fullSix = [...cleanFive, "help"];
+
+  return fullSix.map((cmd, idx) => {
+    const cleanCmd = cmd.replace(/^\//, "").toLowerCase();
+    const meta = COMMAND_META[cleanCmd] || {
+      title: cleanCmd.toUpperCase().substring(0, 10),
+      sub: `/${cleanCmd.toUpperCase()}`,
+      icon: "dev",
+    };
+
+    return {
+      title: meta.title,
+      sub: meta.sub,
+      icon: meta.icon,
+      command: `/${cleanCmd}`,
+      bounds: GRID_BOUNDS[idx],
+    };
+  });
+}
 
 /**
  * 純 Node.js 原生 PNG 圖像生成器 (黑金主題六宮格選單)
  */
-function generateRichMenuPngBuffer() {
+function generateRichMenuPngBuffer(menuButtons) {
   const width = MENU_WIDTH;
   const height = MENU_HEIGHT;
   const stride = width * 3 + 1;
   const raw = Buffer.alloc(height * stride);
 
-  // 1. 填充深邃黑金背景 (#12151A)
   for (let y = 0; y < height; y++) {
     const rowOffset = y * stride;
     raw[rowOffset] = 0;
@@ -153,13 +200,11 @@ function generateRichMenuPngBuffer() {
     });
   };
 
-  // 繪製向量風格像素圖示
   const drawIcon = (type, cx, cy) => {
     const gr = 235,
       gg = 195,
-      gb = 85; // 香檳金
+      gb = 85;
     if (type === "say") {
-      // 喇叭廣播圖示 (Speaker + Sound Waves)
       fillRect(cx - 36, cy - 14, 18, 28, gr, gg, gb);
       fillRect(cx - 18, cy - 22, 10, 44, gr, gg, gb);
       fillRect(cx - 8, cy - 32, 10, 64, gr, gg, gb);
@@ -179,14 +224,25 @@ function generateRichMenuPngBuffer() {
       fillRect(cx - 3, cy + 16, 6, 18, gr, gg, gb);
       fillRect(cx - 18, cy + 32, 36, 6, gr, gg, gb);
     } else if (type === "repeat") {
-      // 循環重播圖示 (Loop Arrows)
       fillRect(cx - 32, cy - 24, 56, 7, gr, gg, gb);
       fillRect(cx + 18, cy - 32, 8, 23, gr, gg, gb);
       fillRect(cx - 32, cy - 24, 7, 22, gr, gg, gb);
       fillRect(cx - 24, cy + 17, 56, 7, gr, gg, gb);
       fillRect(cx - 26, cy + 9, 8, 23, gr, gg, gb);
       fillRect(cx + 25, cy + 2, 7, 22, gr, gg, gb);
-    } else if (type === "help") {
+    } else if (type === "cal") {
+      strokeRect(cx - 38, cy - 32, 76, 68, 5, gr, gg, gb);
+      fillRect(cx - 38, cy - 32, 76, 18, gr, gg, gb);
+      fillRect(cx - 20, cy - 42, 8, 16, gr, gg, gb);
+      fillRect(cx + 12, cy - 42, 8, 16, gr, gg, gb);
+    } else if (type === "bell") {
+      fillRect(cx - 22, cy - 26, 44, 38, gr, gg, gb);
+      fillRect(cx - 32, cy + 12, 64, 8, gr, gg, gb);
+      fillRect(cx - 8, cy + 22, 16, 10, gr, gg, gb);
+    } else if (type === "stop") {
+      strokeRect(cx - 32, cy - 32, 64, 64, 5, 220, 70, 70);
+      fillRect(cx - 16, cy - 16, 32, 32, 220, 70, 70);
+    } else {
       strokeRect(cx - 34, cy - 34, 68, 68, 5, gr, gg, gb);
       fillRect(cx - 18, cy - 16, 36, 6, gr, gg, gb);
       fillRect(cx - 18, cy - 2, 36, 6, gr, gg, gb);
@@ -194,8 +250,7 @@ function generateRichMenuPngBuffer() {
     }
   };
 
-  // 2. 繪製六宮格卡片、邊框、圖示與文字
-  MENU_BUTTONS.forEach((btn) => {
+  menuButtons.forEach((btn) => {
     const b = btn.bounds;
     const pad = 14;
     const x = b.x + pad;
@@ -212,7 +267,6 @@ function generateRichMenuPngBuffer() {
     drawText(btn.sub, cx, b.y + 285, 3, 170, 180, 195);
   });
 
-  // 3. 組裝標準 PNG 二進制檔案
   const crcTable = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
     let c = n;
@@ -289,13 +343,18 @@ async function linkRichMenuToUser(userId, richMenuId) {
   );
 }
 
-async function createAndActivateRichMenu(accessToken, targetUserId = null) {
+/**
+ * 上傳並建立一個 Rich Menu 實例
+ */
+async function uploadRichMenuInstance(accessToken, menuName, fiveCommands) {
+  const menuButtons = buildMenuButtonsArray(fiveCommands);
+
   const richMenuPayload = {
     size: { width: MENU_WIDTH, height: MENU_HEIGHT },
     selected: true,
-    name: RICH_MENU_NAME,
+    name: menuName,
     chatBarText: "🏠 家居遙控選單",
-    areas: MENU_BUTTONS.map((btn) => ({
+    areas: menuButtons.map((btn) => ({
       bounds: btn.bounds,
       action: {
         type: "message",
@@ -321,7 +380,7 @@ async function createAndActivateRichMenu(accessToken, targetUserId = null) {
 
   const { richMenuId } = await createRes.json();
 
-  const imgBuffer = generateRichMenuPngBuffer();
+  const imgBuffer = generateRichMenuPngBuffer(menuButtons);
   const uploadRes = await fetch(
     `https://api-data.line.me/v2/bot/richmenu/${richMenuId}/content`,
     {
@@ -339,84 +398,106 @@ async function createAndActivateRichMenu(accessToken, targetUserId = null) {
     throw new Error(`上傳 Rich Menu 圖片失敗: ${errText}`);
   }
 
-  const defaultRes = await fetch(
-    `https://api.line.me/v2/bot/user/all/richmenu/${richMenuId}`,
-    {
-      method: "POST",
-      headers: { Authorization: `Bearer ${accessToken}` },
-    },
-  );
-
-  if (!defaultRes.ok) {
-    const errText = await defaultRes.text();
-    throw new Error(`設定預設 Rich Menu 失敗: ${errText}`);
-  }
-
-  const userIds = new Set(
-    (process.env.ALLOWED_LINE_IDS || "")
-      .split(",")
-      .map((id) => id.trim())
-      .filter((id) => id.startsWith("U")),
-  );
-  if (targetUserId && targetUserId.startsWith("U")) {
-    userIds.add(targetUserId);
-  }
-
-  for (const uid of userIds) {
-    await linkRichMenuToUser(uid, richMenuId);
-  }
-
   return richMenuId;
 }
 
+/**
+ * 為指定用戶建立個人化專屬 Rich Menu 並即時綁定 + 持久化儲存
+ */
+async function buildUserCustomRichMenu(userId, fiveCommands) {
+  const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
+  if (!accessToken || accessToken.length < 50) {
+    throw new Error("未設定有效的 LINE_CHANNEL_ACCESS_TOKEN");
+  }
+
+  const userMenuName = `LuckyFamily_User_${userId}`;
+  const existingList = await getRichMenuList(accessToken);
+
+  // 刪除該用戶舊的個人化選單 (不影響其他用戶或系統預設選單)
+  for (const menu of existingList) {
+    if (menu.name === userMenuName) {
+      await deleteRichMenu(accessToken, menu.richMenuId);
+    }
+  }
+
+  const newRichMenuId = await uploadRichMenuInstance(
+    accessToken,
+    userMenuName,
+    fiveCommands,
+  );
+  await linkRichMenuToUser(userId, newRichMenuId);
+  saveUserMenuConfig(userId, fiveCommands);
+
+  logger.info(
+    "LineRichMenu",
+    `✅ 已為用戶 [${userId}] 建立個人化選單 [${fiveCommands.join(", ")}, help] (ID: ${newRichMenuId})`,
+  );
+  return newRichMenuId;
+}
+
+/**
+ * 系統啟動時自動部署全頻道預設選單，並還原所有已儲存的個人化用戶選單
+ */
 async function setupDefaultRichMenu() {
   const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
   if (!accessToken || accessToken.length < 50) return;
 
   try {
     const existingList = await getRichMenuList(accessToken);
-    const found = existingList.find((m) => m.name === RICH_MENU_NAME);
+    let defaultMenu = existingList.find((m) => m.name === DEFAULT_MENU_NAME);
 
-    if (found) {
+    if (!defaultMenu) {
       logger.info(
         "LineRichMenu",
-        `預設 Rich Menu 已存在 (${found.richMenuId})`,
+        "正在部署預設六宮格選單 (SAY / CCTV / DEVICES / RECORD / REPEAT / HELP)...",
       );
-      return found.richMenuId;
+      const newId = await uploadRichMenuInstance(
+        accessToken,
+        DEFAULT_MENU_NAME,
+        DEFAULT_FIVE_COMMANDS,
+      );
+      await fetch(`https://api.line.me/v2/bot/user/all/richmenu/${newId}`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${accessToken}` },
+      });
+      logger.info("LineRichMenu", `✅ 預設 Rich Menu 部署成功！ID: ${newId}`);
     }
 
-    // 清理舊版本選單並自動升級部署 v3 選單
-    for (const oldMenu of existingList) {
-      await deleteRichMenu(accessToken, oldMenu.richMenuId);
+    // 還原已保存的個人化用戶選單綁定
+    const savedConfigs = loadUserMenuConfigs();
+    for (const [uid, fiveCmds] of Object.entries(savedConfigs)) {
+      const userMenuName = `LuckyFamily_User_${uid}`;
+      const existingUserMenu = existingList.find(
+        (m) => m.name === userMenuName,
+      );
+      if (existingUserMenu) {
+        await linkRichMenuToUser(uid, existingUserMenu.richMenuId);
+      } else {
+        await buildUserCustomRichMenu(uid, fiveCmds);
+      }
     }
-
-    logger.info(
-      "LineRichMenu",
-      "正在自動部署新版 Line 六宮格選單 (SAY / CCTV / DEVICES / RECORD / REPEAT / HELP)...",
-    );
-    const newId = await createAndActivateRichMenu(accessToken);
-    logger.info("LineRichMenu", `✅ Line Rich Menu v3 部署成功！ID: ${newId}`);
-    return newId;
   } catch (err) {
-    logger.error("LineRichMenu", "自動部署 Rich Menu 失敗", err);
+    logger.error("LineRichMenu", "初始化 Rich Menu 失敗", err);
   }
 }
 
 async function rebuildRichMenu(targetUserId = null) {
-  const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
-  if (!accessToken || accessToken.length < 50) {
-    throw new Error("未設定有效的 LINE_CHANNEL_ACCESS_TOKEN");
+  const savedConfigs = loadUserMenuConfigs();
+  if (
+    targetUserId &&
+    Array.isArray(savedConfigs[targetUserId]) &&
+    savedConfigs[targetUserId].length === 5
+  ) {
+    return await buildUserCustomRichMenu(
+      targetUserId,
+      savedConfigs[targetUserId],
+    );
   }
-
-  const existingList = await getRichMenuList(accessToken);
-  for (const menu of existingList) {
-    await deleteRichMenu(accessToken, menu.richMenuId);
-  }
-
-  return await createAndActivateRichMenu(accessToken, targetUserId);
+  return await buildUserCustomRichMenu(targetUserId, DEFAULT_FIVE_COMMANDS);
 }
 
 module.exports = {
   setupDefaultRichMenu,
   rebuildRichMenu,
+  buildUserCustomRichMenu,
 };
