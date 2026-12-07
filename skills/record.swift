@@ -1,87 +1,129 @@
 import Foundation
 import AVFoundation
 
+setbuf(stdout, nil)
+
 let args = CommandLine.arguments
-if args.count < 3 {
-    fputs("Usage: record_bin <output_path> <duration_seconds>\n", stderr)
+guard args.count >= 3 else {
+    fputs("Usage: record_bin <output_path> <max_seconds> [silence_stop_sec] [no_speech_timeout_sec]\n", stderr)
     exit(1)
 }
 
 let outputPath = args[1]
-guard let duration = Double(args[2]), duration > 0 else {
-    fputs("ERROR: Invalid duration\n", stderr)
+let maxSeconds = Double(args[2]) ?? 60.0
+// 預設連續靜音 2.5 秒自動結束；若傳入 0 則退回固定秒數模式
+let silenceStopSec = args.count >= 4 ? (Double(args[3]) ?? 2.5) : 2.5
+// 開頭完全無人說話超時秒數 (預設 8.0 秒)
+let noSpeechTimeoutSec = args.count >= 5 ? (Double(args[4]) ?? 8.0) : 8.0
+
+let outputURL = URL(fileURLWithPath: outputPath)
+let audioEngine = AVAudioEngine()
+let inputNode = audioEngine.inputNode
+let recordingFormat = inputNode.outputFormat(forBus: 0)
+
+guard recordingFormat.sampleRate > 0 else {
+    fputs("ERROR: No valid microphone input device detected.\n", stderr)
     exit(1)
 }
 
-let url = URL(fileURLWithPath: outputPath)
-
-// 使用 AVAudioEngine 擷取原生音訊流 (直接經 CoreAudio HAL 收音，徹底避免 AVCaptureDevice 假報錯)
-let engine = AVAudioEngine()
-let inputNode = engine.inputNode
-
-// 先 prepare 引擎，讓 CoreAudio 鎖定當前系統預設麥克風輸入格式
-engine.prepare()
-
-let hardwareFormat = inputNode.outputFormat(forBus: 0)
-let sampleRate = hardwareFormat.sampleRate > 0 ? hardwareFormat.sampleRate : 44100.0
-let channelCount = hardwareFormat.channelCount > 0 ? min(hardwareFormat.channelCount, 2) : 1
-
-guard let recordingFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: channelCount, interleaved: false) else {
-    fputs("ERROR: 無法建立 AVAudioFormat\n", stderr)
-    exit(1)
-}
-
-let recordSettings: [String: Any] = [
+let settings: [String: Any] = [
     AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-    AVSampleRateKey: sampleRate,
-    AVNumberOfChannelsKey: Int(channelCount),
+    AVSampleRateKey: recordingFormat.sampleRate,
+    AVNumberOfChannelsKey: recordingFormat.channelCount,
     AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue
 ]
 
 var audioFile: AVAudioFile?
 do {
-    audioFile = try AVAudioFile(forWriting: url, settings: recordSettings)
+    audioFile = try AVAudioFile(forWriting: outputURL, settings: settings)
 } catch {
-    fputs("ERROR: Failed to create AVAudioFile: \(error.localizedDescription)\n", stderr)
+    fputs("ERROR: Failed to create audio file: \(error.localizedDescription)\n", stderr)
     exit(1)
 }
 
-inputNode.installTap(onBus: 0, bufferSize: 4096, format: recordingFormat) { (buffer, time) in
+let startTime = Date()
+var lastSpeechTime = Date()
+var hasDetectedSpeech = false
+var isStopping = false
+let speechThreshold: Float = 0.015 // 人聲 RMS 能量門檻 (過濾環境冷氣底噪)
+
+func finishRecording(reason: String) {
+    if isStopping { return }
+    isStopping = true
+
+    let actualDuration = Date().timeIntervalSince(startTime)
+    audioEngine.stop()
+    inputNode.removeTap(onBus: 0)
+    audioFile = nil // 確保 AAC 檔案標頭與緩衝區完整寫入磁碟
+
+    print(String(format: "RECORD_DONE|DURATION:%.1f|SPEECH:%@|REASON:%@", actualDuration, hasDetectedSpeech ? "true" : "false", reason))
+    exit(0)
+}
+
+inputNode.installTap(onBus: 0, bufferSize: 2048, format: recordingFormat) { buffer, _ in
+    if isStopping { return }
+
     do {
         try audioFile?.write(from: buffer)
     } catch {
-        fputs("ERROR: Failed to write audio buffer: \(error.localizedDescription)\n", stderr)
+        fputs("ERROR: Audio write error: \(error.localizedDescription)\n", stderr)
+    }
+
+    // 計算目前音訊區塊的 RMS 音量能量
+    if let channelData = buffer.floatChannelData?[0] {
+        let frameLength = Int(buffer.frameLength)
+        if frameLength > 0 {
+            var sumSquares: Float = 0.0
+            for i in 0..<frameLength {
+                let sample = channelData[i]
+                sumSquares += sample * sample
+            }
+            let rms = sqrt(sumSquares / Float(frameLength))
+            if rms >= speechThreshold {
+                hasDetectedSpeech = true
+                lastSpeechTime = Date()
+            }
+        }
     }
 }
 
 do {
-    try engine.start()
-} catch {
-    fputs("ERROR: Failed to start AVAudioEngine: \(error.localizedDescription)\n", stderr)
-    exit(1)
-}
+    audioEngine.prepare()
+    try audioEngine.start()
+    print("RECORDING_STARTED")
 
-// 運行指定錄音秒數
-Thread.sleep(forTimeInterval: duration)
+    // 每 0.25 秒檢查一次 VAD 語音活動狀態
+    Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+        if isStopping { return }
 
-inputNode.removeTap(onBus: 0)
-engine.stop()
+        let now = Date()
+        let elapsed = now.timeIntervalSince(startTime)
+        let silenceDuration = now.timeIntervalSince(lastSpeechTime)
 
-// 關閉 File Handle 確保 Flush 至硬碟
-audioFile = nil
+        // 1. 達到最大錄音時間上限
+        if elapsed >= maxSeconds {
+            finishRecording(reason: "MAX_DURATION")
+            return
+        }
 
-// 驗證錄音檔案有效性
-if FileManager.default.fileExists(atPath: outputPath) {
-    let attr = try? FileManager.default.attributesOfItem(atPath: outputPath)
-    let fileSize = (attr?[.size] as? NSNumber)?.uint64Value ?? 0
-    if fileSize > 2048 {
-        print("RECORDING_SUCCESS")
-        exit(0)
-    } else {
-        fputs("ERROR: Recorded file size too small (\(fileSize) bytes)\n", stderr)
-        exit(1)
+        // 若啟用智能 VAD (silenceStopSec > 0)
+        if silenceStopSec > 0 {
+            // 2. 開頭無人講嘢超時 (避免白等)
+            if !hasDetectedSpeech && noSpeechTimeoutSec > 0 && elapsed >= noSpeechTimeoutSec {
+                finishRecording(reason: "NO_SPEECH")
+                return
+            }
+
+            // 3. 已經講過嘢，且連續靜音超過設定秒數 (至少錄滿 2.5 秒)
+            if hasDetectedSpeech && elapsed >= 2.5 && silenceDuration >= silenceStopSec {
+                finishRecording(reason: "SILENCE_AFTER_SPEECH")
+                return
+            }
+        }
     }
-} else {
-    fputs("ERROR: Output file does not exist\n", stderr)
+
+    RunLoop.main.run()
+} catch {
+    fputs("ERROR: AudioEngine failed to start: \(error.localizedDescription)\n", stderr)
     exit(1)
 }

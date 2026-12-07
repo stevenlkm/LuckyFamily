@@ -21,6 +21,23 @@ function getRecordExecutable() {
   return { cmd: "swift", args: [swiftPath] };
 }
 
+/**
+ * 解析 record_bin 輸出的智能錄音統計資訊
+ */
+function parseRecordStats(stdout) {
+  const match = (stdout || "").match(
+    /RECORD_DONE\|DURATION:([\d.]+)\|SPEECH:(true|false)\|REASON:([A-Z_]+)/,
+  );
+  if (!match) {
+    return { duration: null, hasSpeech: true, reason: "COMPLETED" };
+  }
+  return {
+    duration: parseFloat(match[1]),
+    hasSpeech: match[2] === "true",
+    reason: match[3],
+  };
+}
+
 function processNextAiTask() {
   if (isAiProcessing || aiQueue.length === 0) return;
 
@@ -119,40 +136,42 @@ function processNextRecordTask() {
   executeRecord(
     nextTask.bot,
     nextTask.msg,
-    nextTask.durationSeconds,
+    nextTask.maxSeconds,
     nextTask.contextPrompt,
     nextTask.senderMeta,
   );
 }
 
-function executeRecord(
-  bot,
-  msg,
-  durationSeconds,
-  contextPrompt,
-  senderMeta = null,
-) {
+function executeRecord(bot, msg, maxSeconds, contextPrompt, senderMeta = null) {
   isRecording = true;
   const chatId = msg.chat.id;
   const tmpFilePath = path.join(os.tmpdir(), `rec_${Date.now()}.m4a`);
   const execInfo = getRecordExecutable();
 
-  const spawnArgs = [...execInfo.args, tmpFilePath, String(durationSeconds)];
+  const silenceStop = process.env.VAD_SILENCE_SECONDS || "2.5";
+  const noSpeechTimeout = "8.0";
+  const spawnArgs = [
+    ...execInfo.args,
+    tmpFilePath,
+    String(maxSeconds),
+    String(silenceStop),
+    noSpeechTimeout,
+  ];
 
   logger.task(
     chatId,
     "record",
-    `開始執行 ${durationSeconds} 秒現場環境錄音 (指令: ${execInfo.cmd} ${spawnArgs.join(" ")})`,
+    `開始智能人聲偵測錄音 (上限 ${maxSeconds} 秒，靜音 ${silenceStop} 秒自動結束)`,
   );
   bot.safeSendMessage(
     chatId,
-    `🎙️ 正在進行 ${durationSeconds} 秒現場環境錄音，請稍候...`,
+    `🎙️ 正在智能聆聽現場聲音（講完停頓 ${silenceStop} 秒自動結束，最長 ${maxSeconds} 秒）...`,
   );
 
   const childProc = execFile(
     execInfo.cmd,
     spawnArgs,
-    { timeout: (durationSeconds + 15) * 1000 },
+    { timeout: (maxSeconds + 15) * 1000 },
     async (error, stdout, stderr) => {
       bot.unregisterActiveTask(chatId, "record");
 
@@ -160,7 +179,6 @@ function executeRecord(
         if (error) {
           const errMsg = (stderr || stdout || error.message).trim();
           logger.error("RecordSkill", `錄音腳本失敗: ${errMsg}`, error);
-
           if (fs.existsSync(tmpFilePath)) fs.unlinkSync(tmpFilePath);
 
           bot.safeSendMessage(
@@ -175,13 +193,23 @@ function executeRecord(
           );
           bot.safeSendMessage(chatId, "❌ 錄音失敗：找不到錄音檔案。");
         } else {
+          const stats = parseRecordStats(stdout);
           const fileStats = fs.statSync(tmpFilePath);
+          const actualSecStr = stats.duration
+            ? `${stats.duration} 秒`
+            : `${maxSeconds} 秒`;
           logger.info(
             "RecordSkill",
-            `錄音成功完成，檔案大小: ${fileStats.size} bytes`,
+            `智能錄音結束 (時長: ${actualSecStr}, 偵測到人聲: ${stats.hasSpeech}, 原因: ${stats.reason})`,
           );
 
-          if (fileStats.size < 2048) {
+          if (!stats.hasSpeech && stats.reason === "NO_SPEECH") {
+            if (fs.existsSync(tmpFilePath)) fs.unlinkSync(tmpFilePath);
+            bot.safeSendMessage(
+              chatId,
+              `🔇 現場連續 ${noSpeechTimeout} 秒未偵測到人聲說話，已自動提早結束錄音（省去無效 AI 分析）。`,
+            );
+          } else if (fileStats.size < 2048) {
             logger.warn("RecordSkill", "錄音檔案體積小於 2KB，判定為無效聲音");
             if (fs.existsSync(tmpFilePath)) fs.unlinkSync(tmpFilePath);
             bot.safeSendMessage(
@@ -189,20 +217,24 @@ function executeRecord(
               "❌ 錄音失敗：錄音檔案長度無效，請確認麥克風收音是否正常。",
             );
           } else {
+            const reasonLabel =
+              stats.reason === "SILENCE_AFTER_SPEECH"
+                ? "講完自動停止"
+                : "達到上限";
             await bot.safeSendMessage(
               chatId,
-              "📤 錄音完成，正在傳送語音訊息...",
+              `📤 錄音完成（共 ${actualSecStr}，${reasonLabel}），正在傳送語音...`,
             );
 
             await bot.sendVoice(chatId, tmpFilePath, {
-              caption: `🎙️ Mac Studio ${durationSeconds} 秒現場環境錄音`,
+              caption: `🎙️ Mac Studio 智能現場錄音 (${actualSecStr})`,
             });
 
             enqueueAiTask(bot, chatId, tmpFilePath, contextPrompt, senderMeta);
           }
         }
       } catch (err) {
-        logger.error("RecordSkill", "傳送語音訊息至 Telegram 失敗", err);
+        logger.error("RecordSkill", "傳送語音訊息失敗", err);
         bot.safeSendMessage(chatId, `❌ 傳送錄音失敗: ${err.message}`);
         if (fs.existsSync(tmpFilePath)) fs.unlinkSync(tmpFilePath);
       } finally {
@@ -235,15 +267,17 @@ function executeRecord(
 async function startRecordTask(
   bot,
   msg,
-  durationSeconds = 60,
+  durationSeconds = null,
   contextPrompt = null,
   senderMeta = null,
 ) {
+  const maxSecs =
+    durationSeconds || parseInt(process.env.RECORD_MAX_SECONDS || "60", 10);
   if (isRecording) {
     recordingQueue.push({
       bot,
       msg,
-      durationSeconds,
+      maxSeconds: maxSecs,
       contextPrompt,
       senderMeta,
     });
@@ -257,19 +291,20 @@ async function startRecordTask(
     );
   }
 
-  executeRecord(bot, msg, durationSeconds, contextPrompt, senderMeta);
+  executeRecord(bot, msg, maxSecs, contextPrompt, senderMeta);
 }
 
 module.exports = {
   name: "Audio Record",
-  description: "Mac 本地環境錄音",
+  description: "Mac 本地環境智能錄音",
   startRecordTask,
   enqueueAiTask,
+  parseRecordStats,
   isRecordingActive: () => isRecording,
   commands: [
     {
       cmd: "record",
-      desc: "進行 1 分鐘現場環境錄音、發送語音訊息並觸發 Ollama AI 對話分析 (別名: /rec)",
+      desc: "智能偵測人聲錄音（講完自動停止，最長 60 秒）並觸發 Ollama AI 分析 (別名: /rec)",
       regex: /^\/(record|rec)$/,
       handler: async (bot, msg) => {
         const platform =
@@ -286,7 +321,7 @@ module.exports = {
           displayName: `${firstName}${username}`,
         };
 
-        await startRecordTask(bot, msg, 60, null, senderMeta);
+        await startRecordTask(bot, msg, null, null, senderMeta);
       },
     },
   ],

@@ -90,7 +90,7 @@ function startWakeWordViaTerminalFallback(phrase, execInfo) {
         } catch (e) {}
 
         const now = Date.now();
-        if (now - lastTriggerTime >= 15000) {
+        if (now - lastTriggerTime >= 10000) {
           lastTriggerTime = now;
           logger.info(
             "WakeWordSkill",
@@ -148,7 +148,7 @@ function startWakeWordListener() {
         logger.info("WakeWordSkill", `🗣️ 實時聽寫: "${lastHeardSnippet}"`);
       } else if (line.includes("WAKE_DETECTED")) {
         const now = Date.now();
-        if (now - lastTriggerTime < 15000) return;
+        if (now - lastTriggerTime < 10000) return;
         lastTriggerTime = now;
 
         logger.info("WakeWordSkill", `⚡ 偵測到喚醒詞呼叫！原始辨識: ${line}`);
@@ -184,6 +184,9 @@ function startWakeWordListener() {
   });
 }
 
+/**
+ * 聽到「Lucky AI」後：播放提示音 -> 智能人聲偵測錄音 (講完即停，最長 45 秒) -> 轉發錄音檔與 Ollama 分析
+ */
 function handleWakeWordTriggered() {
   if (!globalBotRef) return;
   isCapturingCommand = true;
@@ -200,10 +203,14 @@ function handleWakeWordTriggered() {
   }
 
   const primaryChatId = allowedIds[0];
-  const durationSeconds = parseInt(
-    process.env.WAKEWORD_RECORD_SECONDS || "15",
+  const maxSeconds = parseInt(
+    process.env.WAKEWORD_MAX_SECONDS ||
+      process.env.WAKEWORD_RECORD_SECONDS ||
+      "45",
     10,
   );
+  const silenceStop = process.env.VAD_SILENCE_SECONDS || "2.2";
+  const noSpeechTimeout = "6.0";
   const phrase = (process.env.WAKEWORD_PHRASE || "Lucky AI").trim();
 
   const chimePath = path.join(__dirname, "..", "assets", "sounds", "chime.mp3");
@@ -213,30 +220,27 @@ function handleWakeWordTriggered() {
     execFile("say", ["-v", "Sin-Ji", "喺度，請講"], () => {});
   }
 
-  if (typeof globalBotRef.broadcastToAllowedTelegramUsers === "function") {
-    globalBotRef
-      .broadcastToAllowedTelegramUsers(
-        `🎙️ *現場語音喚醒觸發 (「${phrase}」)*\n正在錄製現場用戶說話 (${durationSeconds} 秒)...`,
-        { parse_mode: "Markdown" },
-      )
-      .catch(() => {});
-  }
-
   setTimeout(() => {
     const tmpFilePath = path.join(os.tmpdir(), `wake_${Date.now()}.m4a`);
     const recExec = getRecordExecutable();
-    const spawnArgs = [...recExec.args, tmpFilePath, String(durationSeconds)];
+    const spawnArgs = [
+      ...recExec.args,
+      tmpFilePath,
+      String(maxSeconds),
+      String(silenceStop),
+      noSpeechTimeout,
+    ];
 
     logger.task(
       primaryChatId,
       "wakeword-rec",
-      `開始錄製喚醒詞後續語音 (${durationSeconds} 秒)...`,
+      `開始智能錄製喚醒詞後續語音 (最長 ${maxSeconds} 秒，講完靜音 ${silenceStop} 秒即停)...`,
     );
 
     execFile(
       recExec.cmd,
       spawnArgs,
-      { timeout: (durationSeconds + 15) * 1000 },
+      { timeout: (maxSeconds + 15) * 1000 },
       async (error, stdout, stderr) => {
         try {
           if (error || !fs.existsSync(tmpFilePath)) {
@@ -249,15 +253,27 @@ function handleWakeWordTriggered() {
             logger.error("WakeWordSkill", `喚醒後錄音失敗: ${errMsg}`);
             if (fs.existsSync(tmpFilePath)) fs.unlinkSync(tmpFilePath);
           } else {
-            const stats = fs.statSync(tmpFilePath);
-            if (stats.size < 2048) {
+            const stats = recordSkill.parseRecordStats(stdout);
+            const fileStats = fs.statSync(tmpFilePath);
+            const actualSecStr = stats.duration
+              ? `${stats.duration} 秒`
+              : `${maxSeconds} 秒`;
+
+            // 若喚醒後 6 秒內無人說話 (誤觸發)，靜默放棄並即時恢復待命，避免洗版 Telegram
+            if (!stats.hasSpeech && stats.reason === "NO_SPEECH") {
+              logger.info(
+                "WakeWordSkill",
+                `喚醒後 ${noSpeechTimeout} 秒未偵測到說話，判定為環境誤觸發，已自動恢復監聽。`,
+              );
+              fs.unlinkSync(tmpFilePath);
+            } else if (fileStats.size < 2048) {
               logger.warn("WakeWordSkill", "錄音體積過小，略過處理");
               fs.unlinkSync(tmpFilePath);
             } else {
               for (const targetId of allowedIds) {
                 await globalBotRef
                   .sendVoice(targetId, tmpFilePath, {
-                    caption: `🎙️ 【現場語音喚醒：${phrase}】用戶說話錄音 (${durationSeconds}秒)`,
+                    caption: `🎙️ 【現場語音喚醒：${phrase}】用戶說話錄音 (${actualSecStr})`,
                   })
                   .catch((err) => {
                     logger.error(
@@ -286,7 +302,7 @@ function handleWakeWordTriggered() {
           }
         } finally {
           isCapturingCommand = false;
-          setTimeout(startWakeWordListener, 1500);
+          setTimeout(startWakeWordListener, 1200);
         }
       },
     );
@@ -337,7 +353,7 @@ module.exports = {
           ? wakeProc
             ? "🟢 正在監聽中"
             : isCapturingCommand
-              ? "🎙️ 正在錄音處理中"
+              ? "🎙️ 正在智能錄音處理中"
               : "🟡 待命重連中"
           : "🔴 已關閉";
         return bot.safeSendMessage(
@@ -348,7 +364,7 @@ module.exports = {
             `• 使用咪高風：\`${activeMicDevice}\`\n` +
             `• 即時音量峰值：\`${latestMicPeak}\` (講嘢時應大於 0.02)\n` +
             `• 最近聽到聲音：\`${lastHeardSnippet}\`\n` +
-            `• 喚醒錄音長度：${process.env.WAKEWORD_RECORD_SECONDS || 15} 秒`,
+            `• 智能錄音設定：講完靜音 ${process.env.VAD_SILENCE_SECONDS || 2.5} 秒自動結束 (最長 ${process.env.WAKEWORD_MAX_SECONDS || 45} 秒)`,
           { parse_mode: "Markdown" },
         );
       },
