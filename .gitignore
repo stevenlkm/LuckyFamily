@@ -1,5 +1,7 @@
 # General
 calendar_bin
+line_menus.json
+wakeword_bin
 
 # Logs
 logs

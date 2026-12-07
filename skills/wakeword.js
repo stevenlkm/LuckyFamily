@@ -11,6 +11,8 @@ let isCapturingCommand = false;
 let lastTriggerTime = 0;
 let globalBotRef = null;
 let lastHeardSnippet = "(尚未收到聲音)";
+let activeMicDevice = "偵測中...";
+let latestMicPeak = "0.0000";
 
 function getWakeWordExecutable() {
   const binPath = path.join(__dirname, "wakeword_bin");
@@ -46,13 +48,9 @@ function stopWakeWordListener() {
     } catch (e) {}
     wakeProc = null;
   }
-  // 確保清理任何殘留的 wakeword_bin 背景進程
   exec("pkill -f wakeword_bin", () => {});
 }
 
-/**
- * 當 PM2 背景進程被 macOS TCC 阻截語音識別時，自動借用已獲授權的 Terminal 在背景監聽
- */
 function startWakeWordViaTerminalFallback(phrase, execInfo) {
   const signalFile = path.join(os.tmpdir(), `wake_signal_${Date.now()}.txt`);
   const fullCmd = `"${execInfo.cmd}" "${phrase}" > "${signalFile}" 2>&1`;
@@ -76,10 +74,13 @@ function startWakeWordViaTerminalFallback(phrase, execInfo) {
     if (fs.existsSync(signalFile)) {
       const content = fs.readFileSync(signalFile, "utf8");
       const lines = content.trim().split("\n");
-      const lastLine = lines[lines.length - 1] || "";
-
-      if (lastLine.startsWith("HEARD:")) {
-        lastHeardSnippet = lastLine.replace("HEARD:", "").trim();
+      for (const line of lines.slice(-5)) {
+        if (line.startsWith("MIC_DEVICE:"))
+          activeMicDevice = line.replace("MIC_DEVICE:", "").trim();
+        if (line.startsWith("PEAK:"))
+          latestMicPeak = line.replace("PEAK:", "").trim();
+        if (line.startsWith("HEARD:"))
+          lastHeardSnippet = line.replace("HEARD:", "").trim();
       }
 
       if (content.includes("WAKE_DETECTED")) {
@@ -129,13 +130,22 @@ function startWakeWordListener() {
   wakeProc.stdout.on("data", (data) => {
     const lines = data.toString().trim().split("\n");
     for (const line of lines) {
-      if (line.includes("LISTENING_STARTED")) {
+      if (line.startsWith("MIC_DEVICE:")) {
+        activeMicDevice = line.replace("MIC_DEVICE:", "").trim();
+        logger.info(
+          "WakeWordSkill",
+          `🎤 當前使用咪高風裝置: [${activeMicDevice}]`,
+        );
+      } else if (line.startsWith("PEAK:")) {
+        latestMicPeak = line.replace("PEAK:", "").trim();
+      } else if (line.includes("LISTENING_STARTED")) {
         logger.info(
           "WakeWordSkill",
           `🟢 已進入全天候「${phrase}」語音待命狀態`,
         );
       } else if (line.startsWith("HEARD:")) {
         lastHeardSnippet = line.replace("HEARD:", "").trim();
+        logger.info("WakeWordSkill", `🗣️ 實時聽寫: "${lastHeardSnippet}"`);
       } else if (line.includes("WAKE_DETECTED")) {
         const now = Date.now();
         if (now - lastTriggerTime < 15000) return;
@@ -332,7 +342,13 @@ module.exports = {
           : "🔴 已關閉";
         return bot.safeSendMessage(
           chatId,
-          `👂 *語音喚醒監聽狀態*\n• 喚醒詞：\`${phrase}\`\n• 狀態：${statusStr}\n• 最近聽到聲音片段：\`${lastHeardSnippet}\`\n• 喚醒錄音長度：${process.env.WAKEWORD_RECORD_SECONDS || 15} 秒`,
+          `👂 *語音喚醒監聽狀態*\n` +
+            `• 喚醒詞：\`${phrase}\`\n` +
+            `• 狀態：${statusStr}\n` +
+            `• 使用咪高風：\`${activeMicDevice}\`\n` +
+            `• 即時音量峰值：\`${latestMicPeak}\` (講嘢時應大於 0.02)\n` +
+            `• 最近聽到聲音：\`${lastHeardSnippet}\`\n` +
+            `• 喚醒錄音長度：${process.env.WAKEWORD_RECORD_SECONDS || 15} 秒`,
           { parse_mode: "Markdown" },
         );
       },
