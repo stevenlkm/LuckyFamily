@@ -21,9 +21,6 @@ function getRecordExecutable() {
   return { cmd: "swift", args: [swiftPath] };
 }
 
-/**
- * 處理 AI 分析 Task Queue (FIFO 順序執行，並將分析報告轉發給所有 ALLOWED_TELEGRAM_IDS)
- */
 function processNextAiTask() {
   if (isAiProcessing || aiQueue.length === 0) return;
 
@@ -74,15 +71,13 @@ function processNextAiTask() {
         ? `📌 *觸發來源*：${senderMeta.platform} - ${senderMeta.displayName}\n`
         : "";
       const contextLine = contextPrompt
-        ? `🗣️ *廣播語句*：「${contextPrompt}」\n`
+        ? `🗣️ *廣播/喚醒語句*：「${contextPrompt}」\n`
         : "";
 
       const report = `🧠 *Ollama (${ollamaModel}) 對話分析報告*\n${sourceLine}${contextLine}\n${result.analysis}`;
 
-      // 1. 發送給原發起指令的用戶 (Telegram 或 Line)
       await bot.safeSendMessage(chatId, report, { parse_mode: "Markdown" });
 
-      // 2. 一併轉發給 Telegram 內所有 ALLOWED_TELEGRAM_IDS (若原發起者已在 Telegram 則自動去重避免重複發送)
       if (typeof bot.broadcastToAllowedTelegramUsers === "function") {
         const isOrigTelegram = senderMeta && senderMeta.platform === "Telegram";
         const excludeId = isOrigTelegram ? chatId : null;
@@ -269,6 +264,8 @@ module.exports = {
   name: "Audio Record",
   description: "Mac 本地環境錄音",
   startRecordTask,
+  enqueueAiTask,
+  isRecordingActive: () => isRecording,
   commands: [
     {
       cmd: "record",
