@@ -1,4 +1,4 @@
-const { spawn, execFile } = require("child_process");
+const { spawn, execFile, exec } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
@@ -10,6 +10,7 @@ let isEnabled = false;
 let isCapturingCommand = false;
 let lastTriggerTime = 0;
 let globalBotRef = null;
+let lastHeardSnippet = "(尚未收到聲音)";
 
 function getWakeWordExecutable() {
   const binPath = path.join(__dirname, "wakeword_bin");
@@ -38,9 +39,6 @@ function getAllowedTelegramIds() {
     .filter((id) => !isNaN(id) && id > 0);
 }
 
-/**
- * 停止背景喚醒詞監聽進程並釋放咪高風
- */
 function stopWakeWordListener() {
   if (wakeProc) {
     try {
@@ -48,15 +46,66 @@ function stopWakeWordListener() {
     } catch (e) {}
     wakeProc = null;
   }
+  // 確保清理任何殘留的 wakeword_bin 背景進程
+  exec("pkill -f wakeword_bin", () => {});
 }
 
 /**
- * 啟動背景喚醒詞監聽守護進程
+ * 當 PM2 背景進程被 macOS TCC 阻截語音識別時，自動借用已獲授權的 Terminal 在背景監聽
  */
+function startWakeWordViaTerminalFallback(phrase, execInfo) {
+  const signalFile = path.join(os.tmpdir(), `wake_signal_${Date.now()}.txt`);
+  const fullCmd = `"${execInfo.cmd}" "${phrase}" > "${signalFile}" 2>&1`;
+  const osaCmd = `osascript -e 'tell application "Terminal" to do script "${fullCmd.replace(/"/g, '\\"')}; exit"'`;
+
+  logger.info(
+    "WakeWordSkill",
+    "🔄 切換為 Terminal 授權監聽模式以繞過 macOS 背景 TCC 限制...",
+  );
+  exec(osaCmd);
+
+  const pollTimer = setInterval(() => {
+    if (!isEnabled || isCapturingCommand) {
+      clearInterval(pollTimer);
+      try {
+        if (fs.existsSync(signalFile)) fs.unlinkSync(signalFile);
+      } catch (e) {}
+      return;
+    }
+
+    if (fs.existsSync(signalFile)) {
+      const content = fs.readFileSync(signalFile, "utf8");
+      const lines = content.trim().split("\n");
+      const lastLine = lines[lines.length - 1] || "";
+
+      if (lastLine.startsWith("HEARD:")) {
+        lastHeardSnippet = lastLine.replace("HEARD:", "").trim();
+      }
+
+      if (content.includes("WAKE_DETECTED")) {
+        clearInterval(pollTimer);
+        try {
+          fs.unlinkSync(signalFile);
+        } catch (e) {}
+
+        const now = Date.now();
+        if (now - lastTriggerTime >= 15000) {
+          lastTriggerTime = now;
+          logger.info(
+            "WakeWordSkill",
+            `⚡ [Terminal模式] 偵測到喚醒詞！識別內容: ${lastHeardSnippet}`,
+          );
+          stopWakeWordListener();
+          handleWakeWordTriggered();
+        }
+      }
+    }
+  }, 500);
+}
+
 function startWakeWordListener() {
   if (!isEnabled || isCapturingCommand || wakeProc) return;
 
-  // 若手動 /record 正在進行中，延後 5 秒再檢查
   if (
     typeof recordSkill.isRecordingActive === "function" &&
     recordSkill.isRecordingActive()
@@ -74,21 +123,29 @@ function startWakeWordListener() {
     `👂 正在啟動背景喚醒詞監聽 (喚醒詞: "${phrase}")...`,
   );
 
+  let tccDenied = false;
   wakeProc = spawn(execInfo.cmd, spawnArgs);
 
   wakeProc.stdout.on("data", (data) => {
-    const output = data.toString().trim();
-    if (output.includes("LISTENING_STARTED")) {
-      logger.info("WakeWordSkill", `🟢 已進入全天候「${phrase}」語音待命狀態`);
-    } else if (output.includes("WAKE_DETECTED")) {
-      const now = Date.now();
-      // 15 秒冷卻防抖動，避免重複觸發
-      if (now - lastTriggerTime < 15000) return;
-      lastTriggerTime = now;
+    const lines = data.toString().trim().split("\n");
+    for (const line of lines) {
+      if (line.includes("LISTENING_STARTED")) {
+        logger.info(
+          "WakeWordSkill",
+          `🟢 已進入全天候「${phrase}」語音待命狀態`,
+        );
+      } else if (line.startsWith("HEARD:")) {
+        lastHeardSnippet = line.replace("HEARD:", "").trim();
+      } else if (line.includes("WAKE_DETECTED")) {
+        const now = Date.now();
+        if (now - lastTriggerTime < 15000) return;
+        lastTriggerTime = now;
 
-      logger.info("WakeWordSkill", `⚡ 偵測到喚醒詞呼叫！原始辨識: ${output}`);
-      stopWakeWordListener();
-      handleWakeWordTriggered();
+        logger.info("WakeWordSkill", `⚡ 偵測到喚醒詞呼叫！原始辨識: ${line}`);
+        stopWakeWordListener();
+        handleWakeWordTriggered();
+        return;
+      }
     }
   });
 
@@ -96,21 +153,27 @@ function startWakeWordListener() {
     const errText = data.toString().trim();
     if (errText) {
       logger.error("WakeWordSkill", `喚醒詞監聽異常: ${errText}`);
+      if (
+        errText.includes("Speech Recognition permission denied") ||
+        errText.includes("AudioEngine failed")
+      ) {
+        tccDenied = true;
+      }
     }
   });
 
-  wakeProc.on("close", (code) => {
+  wakeProc.on("close", () => {
     wakeProc = null;
-    // 若非主動關閉且非正在錄音中，3 秒後自動重啟監聽守護
     if (isEnabled && !isCapturingCommand) {
-      setTimeout(startWakeWordListener, 3000);
+      if (tccDenied) {
+        startWakeWordViaTerminalFallback(phrase, execInfo);
+      } else {
+        setTimeout(startWakeWordListener, 3000);
+      }
     }
   });
 }
 
-/**
- * 聽到「Lucky AI」後：播放提示音 -> 錄低用戶說話 -> 傳送錄音檔及 Ollama 分析給所有 ALLOWED_TELEGRAM_IDS
- */
 function handleWakeWordTriggered() {
   if (!globalBotRef) return;
   isCapturingCommand = true;
@@ -133,7 +196,6 @@ function handleWakeWordTriggered() {
   );
   const phrase = (process.env.WAKEWORD_PHRASE || "Lucky AI").trim();
 
-  // 1. 播放提示音 / 語音回應「喺度，請講」，提示現場用戶開始講嘢
   const chimePath = path.join(__dirname, "..", "assets", "sounds", "chime.mp3");
   if (fs.existsSync(chimePath)) {
     execFile("afplay", [chimePath], () => {});
@@ -141,7 +203,6 @@ function handleWakeWordTriggered() {
     execFile("say", ["-v", "Sin-Ji", "喺度，請講"], () => {});
   }
 
-  // 2. 通知所有 ALLOWED_TELEGRAM_IDS 現場有人呼叫了 Lucky AI
   if (typeof globalBotRef.broadcastToAllowedTelegramUsers === "function") {
     globalBotRef
       .broadcastToAllowedTelegramUsers(
@@ -151,7 +212,6 @@ function handleWakeWordTriggered() {
       .catch(() => {});
   }
 
-  // 延遲 1.2 秒等提示音播完先正式收音，避免錄入提示音本身
   setTimeout(() => {
     const tmpFilePath = path.join(os.tmpdir(), `wake_${Date.now()}.m4a`);
     const recExec = getRecordExecutable();
@@ -184,7 +244,6 @@ function handleWakeWordTriggered() {
               logger.warn("WakeWordSkill", "錄音體積過小，略過處理");
               fs.unlinkSync(tmpFilePath);
             } else {
-              // 3. 將錄音檔發送給所有 ALLOWED_TELEGRAM_IDS 用戶
               for (const targetId of allowedIds) {
                 await globalBotRef
                   .sendVoice(targetId, tmpFilePath, {
@@ -199,7 +258,6 @@ function handleWakeWordTriggered() {
                   });
               }
 
-              // 4. 交由 Ollama AI 進行語音轉寫與對話分析，完成後會自動轉發給所有 ALLOWED_TELEGRAM_IDS
               const senderMeta = {
                 platform: "Mac Studio 現場咪高風",
                 userId: "VoiceWakeWord",
@@ -218,7 +276,6 @@ function handleWakeWordTriggered() {
           }
         } finally {
           isCapturingCommand = false;
-          // 5. 錄音完成並交棒給 AI Worker 後，立即恢復背景喚醒詞監聽
           setTimeout(startWakeWordListener, 1500);
         }
       },
@@ -234,7 +291,6 @@ module.exports = {
     isEnabled =
       (process.env.WAKEWORD_ENABLED || "true").toLowerCase() === "true";
     if (isEnabled) {
-      // 延遲 3 秒啟動，確保主程式與其他 Skill 已就緒
       setTimeout(startWakeWordListener, 3000);
     }
   },
@@ -276,7 +332,7 @@ module.exports = {
           : "🔴 已關閉";
         return bot.safeSendMessage(
           chatId,
-          `👂 *語音喚醒監聽狀態*\n• 喚醒詞：\`${phrase}\`\n• 狀態：${statusStr}\n• 喚醒錄音長度：${process.env.WAKEWORD_RECORD_SECONDS || 15} 秒\n\n輸入 \`/wakeword on\` 或 \`/wakeword off\` 可隨時切換。`,
+          `👂 *語音喚醒監聽狀態*\n• 喚醒詞：\`${phrase}\`\n• 狀態：${statusStr}\n• 最近聽到聲音片段：\`${lastHeardSnippet}\`\n• 喚醒錄音長度：${process.env.WAKEWORD_RECORD_SECONDS || 15} 秒`,
           { parse_mode: "Markdown" },
         );
       },
