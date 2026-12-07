@@ -185,7 +185,7 @@ function startWakeWordListener() {
 }
 
 /**
- * 聽到「Lucky AI」後：播放提示音 -> 智能人聲偵測錄音 (講完即停，最長 45 秒) -> 轉發錄音檔與 Ollama 分析
+ * 聽到「Lucky AI」後：播放 icq-uh-oh.mp3 提示音 -> 智能人聲偵測錄音 -> 轉發錄音檔與 Ollama 分析
  */
 function handleWakeWordTriggered() {
   if (!globalBotRef) return;
@@ -213,9 +213,26 @@ function handleWakeWordTriggered() {
   const noSpeechTimeout = "6.0";
   const phrase = (process.env.WAKEWORD_PHRASE || "Lucky AI").trim();
 
-  const chimePath = path.join(__dirname, "..", "assets", "sounds", "chime.mp3");
-  if (fs.existsSync(chimePath)) {
-    execFile("afplay", [chimePath], () => {});
+  // 優先播放經典 ICQ "Uh-oh!" 提示音，若不存在則降級為 chime.mp3 或語音提示
+  const icqSoundPath = path.join(
+    __dirname,
+    "..",
+    "assets",
+    "sounds",
+    "icq-uh-oh.mp3",
+  );
+  const fallbackChimePath = path.join(
+    __dirname,
+    "..",
+    "assets",
+    "sounds",
+    "chime.mp3",
+  );
+
+  if (fs.existsSync(icqSoundPath)) {
+    execFile("afplay", [icqSoundPath], () => {});
+  } else if (fs.existsSync(fallbackChimePath)) {
+    execFile("afplay", [fallbackChimePath], () => {});
   } else {
     execFile("say", ["-v", "Sin-Ji", "喺度，請講"], () => {});
   }
@@ -259,7 +276,6 @@ function handleWakeWordTriggered() {
               ? `${stats.duration} 秒`
               : `${maxSeconds} 秒`;
 
-            // 若喚醒後 6 秒內無人說話 (誤觸發)，靜默放棄並即時恢復待命，避免洗版 Telegram
             if (!stats.hasSpeech && stats.reason === "NO_SPEECH") {
               logger.info(
                 "WakeWordSkill",
