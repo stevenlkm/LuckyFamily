@@ -29,7 +29,7 @@ function getAllLocalLanIps() {
 }
 
 /**
- * 根據目標 Cast 設備的 IP (例如 192.168.86.25)，自動匹配 Mac Studio 同一子網段的本機網卡 IP
+ * 根據目標 Cast 設備的 IP (例如 192.168.9.238)，自動匹配 Mac Studio 同一子網段的本機網卡 IP
  */
 function matchLocalIpForTarget(targetIp) {
   const lanIps = getAllLocalLanIps();
@@ -41,7 +41,6 @@ function matchLocalIpForTarget(targetIp) {
   );
   if (sameSubnet) return sameSubnet.address;
 
-  // 若子網遮罩較寬 (/16)，比對前兩段
   const targetPrefix16 = targetIp.split(".").slice(0, 2).join(".");
   const sameSubnet16 = lanIps.find((i) =>
     i.address.startsWith(targetPrefix16 + "."),
@@ -68,6 +67,7 @@ function ensureCastMediaServer() {
     res.writeHead(200, {
       "Content-Type": entry.contentType,
       "Content-Length": stat.size,
+      "Content-Disposition": "inline",
       "Accept-Ranges": "bytes",
       "Cache-Control": "no-cache",
     });
@@ -96,7 +96,6 @@ function scanDevicesViaMacDnsSd() {
     browseProc.stdout.on("data", (data) => {
       const lines = data.toString().split("\n");
       for (const line of lines) {
-        // 格式範例: 20:55:01.123  Add  3  14 local.  _googlecast._tcp.  Google-Wifi-xxx
         const match = line.match(
           /Add\s+\d+\s+\d+\s+local\.\s+_googlecast\._tcp\.\s+(.+)$/,
         );
@@ -143,8 +142,8 @@ function resolveSingleDnsSdInstance(instanceName) {
         proc.kill("SIGKILL");
       } catch (e) {}
 
-      // 提取 friendly name (fn=Baby Room) 與主機名稱/端口 (can be reached at xxx.local.:8009)
-      const fnMatch = output.match(/fn=([^\s\\]+(?:\s+[^\s\\=]+)*)/);
+      // 完整提取 TXT record 中的 fn= (支援 \032 轉義空格，例如 fn=Baby\032Room -> "Baby Room")
+      const fnMatch = output.match(/fn=(.+?)(?=\s+[a-z]{1,4}=|$)/i);
       const hostMatch = output.match(/can be reached at\s+([^\s:]+):(\d+)/);
 
       if (hostMatch) {
@@ -154,7 +153,6 @@ function resolveSingleDnsSdInstance(instanceName) {
           ? fnMatch[1].replace(/\\032/g, " ").trim()
           : instanceName;
 
-        // 透過 dns-sd -G v4 解析對應 IPv4 位址
         const ipProc = execFile("dns-sd", ["-G", "v4", hostname]);
         let ipOut = "";
         ipProc.stdout.on("data", (chunk) => {
@@ -275,14 +273,14 @@ async function broadcastAudioToGoogleCast(
 
   const port = ensureCastMediaServer();
 
-  // 先從快取尋找匹配設備；若快取尚未建立則立即執行一次全網卡掃描
   let matchedDevices = [];
   const findFromCache = () => {
     const list = [];
     for (const target of targetNames) {
       const tLow = target.toLowerCase();
       for (const [key, dev] of deviceCache.entries()) {
-        if (key === tLow || key.includes(tLow)) {
+        // 雙向包含匹配，兼容完整名稱 "baby room" 與簡稱 "baby"
+        if (key === tLow || key.includes(tLow) || tLow.includes(key)) {
           if (!list.some((d) => d.ip === dev.ip)) list.push(dev);
         }
       }
@@ -324,7 +322,6 @@ async function broadcastAudioToGoogleCast(
           "GoogleCast",
           `投射至 [${matchedDevices[idx].name}] 失敗: ${r.reason?.message}`,
         );
-        // 若快取 IP 失效，清除該項以便下次自動重新掃描
         deviceCache.delete(matchedDevices[idx].name.toLowerCase());
       }
     });
@@ -340,7 +337,6 @@ async function broadcastAudioToGoogleCast(
   }
 }
 
-// 模組載入後 2 秒自動預熱掃描全網卡 Cast 設備並快取 IP，確保首次 /say 零延遲
 if ((process.env.GOOGLE_CAST_DEVICES || "").trim()) {
   setTimeout(() => {
     ensureCastMediaServer();
