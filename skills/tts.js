@@ -34,10 +34,6 @@ function extractSenderMeta(msg) {
   };
 }
 
-/**
- * 利用 macOS 原生 `say -o` 生成 AIFF，並用 `ffmpeg` 轉碼為標準 MP3 (audio/mpeg)
- * Google Cast / Google Wifi Point 對 MP3 解碼最快 (0.2秒瞬開播放)，不會轉圈圈超時
- */
 function synthesizeSpeechFiles(voice, textToSay) {
   return new Promise((resolve, reject) => {
     const uid = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -67,7 +63,6 @@ function synthesizeSpeechFiles(voice, textToSay) {
           return reject(sayErr);
         }
 
-        // 使用 ffmpeg 轉碼為標準 MP3 (44.1kHz, 128kbps)
         execFile(
           "ffmpeg",
           [
@@ -117,6 +112,9 @@ function playLocalAudio(filePath) {
   });
 }
 
+/**
+ * 核心廣播功能：先等 Google Cast 連線並進入 PLAYING 就緒狀態，再同一毫秒啟動本機 afplay，實現雙端同步無疊聲
+ */
 async function broadcastText(bot, msg, textToSay) {
   const chatId = msg.chat.id;
   const hasChinese = /[\u4e00-\u9fff]/.test(textToSay);
@@ -139,30 +137,52 @@ async function broadcastText(bot, msg, textToSay) {
   }
 
   const { localPath, castPath, contentType, langLabel, cleanup } = synthResult;
+  const hasCastTargets = Boolean(
+    googleCast && castPath && (process.env.GOOGLE_CAST_DEVICES || "").trim(),
+  );
 
   try {
-    const tasks = [playLocalAudio(localPath)];
+    let castResult = { broadcasted: 0 };
 
-    if (googleCast && castPath && process.env.GOOGLE_CAST_DEVICES) {
-      tasks.push(
-        googleCast
-          .broadcastAudioToGoogleCast(castPath, contentType)
-          .catch((err) => {
-            logger.warn(
-              "TtsSkill",
-              `Google Cast 投射異常 (不影響本機播放): ${err.message}`,
-            );
-            return { broadcasted: 0 };
-          }),
-      );
+    if (hasCastTargets) {
+      // 建立同步起播屏障：等 Cast 進入 PLAYING 狀態後才同一瞬間觸發本機 afplay
+      let resolveReadySignal;
+      const readyBarrier = new Promise((resolve) => {
+        resolveReadySignal = resolve;
+      });
+
+      const castPromise = googleCast
+        .broadcastAudioToGoogleCast(castPath, contentType, () =>
+          resolveReadySignal(),
+        )
+        .catch((err) => {
+          logger.warn(
+            "TtsSkill",
+            `Google Cast 投射異常 (不影響本機播放): ${err.message}`,
+          );
+          resolveReadySignal();
+          return { broadcasted: 0 };
+        });
+
+      // 等待 Cast 進入 PLAYING 信號
+      await readyBarrier;
+
+      // Cast 與本機同一瞬間同步播放，並等待兩邊皆完全播放完畢才結束
+      const [, castSettled] = await Promise.allSettled([
+        playLocalAudio(localPath),
+        castPromise,
+      ]);
+
+      if (castSettled.status === "fulfilled" && castSettled.value) {
+        castResult = castSettled.value;
+      }
+    } else {
+      await playLocalAudio(localPath);
     }
 
-    const results = await Promise.allSettled(tasks);
     const castInfo =
-      results[1] &&
-      results[1].status === "fulfilled" &&
-      results[1].value?.broadcasted > 0
-        ? ` + Wi-Fi Cast (${results[1].value.devices.join(", ")})`
+      castResult.broadcasted > 0
+        ? ` + Wi-Fi Cast (${castResult.devices.join(", ")})`
         : "";
 
     logger.info(

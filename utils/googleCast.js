@@ -6,15 +6,11 @@ const { Client, DefaultMediaReceiver } = require("castv2-client");
 const logger = require("./logger");
 
 const castMediaMap = new Map();
-// 快取已探索到的 Google Cast 設備: Map<lowercaseName, { name, ip, port, updatedAt }>
 const deviceCache = new Map();
 
 let mediaServer = null;
 let mediaServerPort = null;
 
-/**
- * 取得 Mac Studio 所有活躍 IPv4 網卡位址 (同時包含 10GB LAN 與 Google Wifi Wi-Fi)
- */
 function getAllLocalLanIps() {
   const interfaces = os.networkInterfaces();
   const ips = [];
@@ -28,9 +24,6 @@ function getAllLocalLanIps() {
   return ips;
 }
 
-/**
- * 根據目標 Cast 設備的 IP (例如 192.168.9.238)，自動匹配 Mac Studio 同一子網段的本機網卡 IP
- */
 function matchLocalIpForTarget(targetIp) {
   const lanIps = getAllLocalLanIps();
   if (lanIps.length === 0) return "127.0.0.1";
@@ -85,9 +78,6 @@ function ensureCastMediaServer() {
   return port;
 }
 
-/**
- * 使用 macOS 系統原生 `dns-sd` 指令掃描所有網卡介面 (10GB LAN + Wi-Fi) 的 Google Cast 設備
- */
 function scanDevicesViaMacDnsSd() {
   return new Promise((resolve) => {
     const instances = new Set();
@@ -142,7 +132,6 @@ function resolveSingleDnsSdInstance(instanceName) {
         proc.kill("SIGKILL");
       } catch (e) {}
 
-      // 完整提取 TXT record 中的 fn=，並同時還原 \032 與反斜線空格 (\ ) 為標準空格
       const fnMatch = output.match(/fn=(.+?)(?=\s+[a-z]{1,4}=|$)/i);
       const hostMatch = output.match(/can be reached at\s+([^\s:]+):(\d+)/);
 
@@ -189,14 +178,31 @@ function resolveSingleDnsSdInstance(instanceName) {
   });
 }
 
-function castAudioUrlToDevice(device, mediaUrl, contentType = "audio/mpeg") {
+/**
+ * 透過 CastV2 協議將音訊 URL 推播至單一設備，並於設備開始播放 (PLAYING) 時觸發 onPlaybackStarted 同步信號
+ */
+function castAudioUrlToDevice(
+  device,
+  mediaUrl,
+  contentType = "audio/mpeg",
+  onPlaybackStarted = null,
+) {
   return new Promise((resolve, reject) => {
     const client = new Client();
     let settled = false;
+    let startedSignaled = false;
+
+    const triggerStartSignal = () => {
+      if (!startedSignaled) {
+        startedSignaled = true;
+        if (typeof onPlaybackStarted === "function") onPlaybackStarted();
+      }
+    };
 
     const finish = (err) => {
       if (settled) return;
       settled = true;
+      triggerStartSignal();
       try {
         client.close();
       } catch (e) {}
@@ -204,9 +210,10 @@ function castAudioUrlToDevice(device, mediaUrl, contentType = "audio/mpeg") {
       else resolve();
     };
 
+    // 長句安全超時上限 45 秒，避免長語音講到一半被斷開
     const timeoutTimer = setTimeout(() => {
       finish(new Error(`連接或播放 ${device.name} (${device.ip}) 超時`));
-    }, 12000);
+    }, 45000);
 
     client.connect({ host: device.ip, port: device.port }, () => {
       client.launch(DefaultMediaReceiver, (err, player) => {
@@ -234,12 +241,16 @@ function castAudioUrlToDevice(device, mediaUrl, contentType = "audio/mpeg") {
 
           logger.info(
             "GoogleCast",
-            `🔊 已透過 Wi-Fi 投射語音至 [${device.name}] (${device.ip}) <- 串流源 ${mediaUrl}`,
+            `🔊 已連接並載入串流至 [${device.name}] (${device.ip})`,
           );
 
           player.on("status", (status) => {
+            if (!status) return;
+            // 當 Chromecast 真正進入 PLAYING 狀態時，立刻通知本機喇叭同步開聲！
+            if (status.playerState === "PLAYING") {
+              triggerStartSignal();
+            }
             if (
-              status &&
               status.playerState === "IDLE" &&
               status.idleReason === "FINISHED"
             ) {
@@ -247,6 +258,9 @@ function castAudioUrlToDevice(device, mediaUrl, contentType = "audio/mpeg") {
               finish(null);
             }
           });
+
+          // 備援：若狀態事件延遲，load 成功後 350ms 亦觸發同步信號
+          setTimeout(triggerStartSignal, 350);
         });
       });
     });
@@ -258,18 +272,28 @@ function castAudioUrlToDevice(device, mediaUrl, contentType = "audio/mpeg") {
   });
 }
 
+/**
+ * 將本地 MP3 音訊檔推播至所有 GOOGLE_CAST_DEVICES，並支援 onReadyToPlay 同步起播回調
+ */
 async function broadcastAudioToGoogleCast(
   audioFilePath,
   contentType = "audio/mpeg",
+  onReadyToPlay = null,
 ) {
   const rawDevices = (process.env.GOOGLE_CAST_DEVICES || "").trim();
-  if (!rawDevices) return { broadcasted: 0 };
+  if (!rawDevices) {
+    if (typeof onReadyToPlay === "function") onReadyToPlay();
+    return { broadcasted: 0 };
+  }
 
   const targetNames = rawDevices
     .split(",")
     .map((d) => d.trim())
     .filter(Boolean);
-  if (targetNames.length === 0) return { broadcasted: 0 };
+  if (targetNames.length === 0) {
+    if (typeof onReadyToPlay === "function") onReadyToPlay();
+    return { broadcasted: 0 };
+  }
 
   const port = ensureCastMediaServer();
 
@@ -298,6 +322,7 @@ async function broadcastAudioToGoogleCast(
       "GoogleCast",
       `所有網卡區網內均找不到符合 [${targetNames.join(", ")}] 的 Google Cast 設備`,
     );
+    if (typeof onReadyToPlay === "function") onReadyToPlay();
     return { broadcasted: 0 };
   }
 
@@ -305,12 +330,26 @@ async function broadcastAudioToGoogleCast(
   const fileId = `cast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.${ext}`;
   castMediaMap.set(fileId, { filePath: audioFilePath, contentType });
 
+  let readyFired = false;
+  const fireOnceReady = () => {
+    if (!readyFired) {
+      readyFired = true;
+      if (typeof onReadyToPlay === "function") onReadyToPlay();
+    }
+  };
+
+  // 安全保底：最多等 3 秒 Cast 握手，逾時亦先讓本機開聲
+  const fallbackReadyTimer = setTimeout(fireOnceReady, 3000);
+
   try {
     const results = await Promise.allSettled(
       matchedDevices.map((dev) => {
         const localIp = matchLocalIpForTarget(dev.ip);
         const mediaUrl = `http://${localIp}:${port}/${fileId}`;
-        return castAudioUrlToDevice(dev, mediaUrl, contentType);
+        return castAudioUrlToDevice(dev, mediaUrl, contentType, () => {
+          clearTimeout(fallbackReadyTimer);
+          fireOnceReady();
+        });
       }),
     );
 
@@ -330,6 +369,8 @@ async function broadcastAudioToGoogleCast(
       devices: matchedDevices.map((d) => d.name),
     };
   } finally {
+    clearTimeout(fallbackReadyTimer);
+    fireOnceReady();
     setTimeout(() => {
       castMediaMap.delete(fileId);
     }, 5000);
