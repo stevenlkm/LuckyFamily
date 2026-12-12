@@ -1,30 +1,97 @@
-const { execFile } = require('child_process');
-const fs = require('fs');
-const path = require('path');
-const os = require('os');
-const recordSkill = require('./record');
-const logger = require('../utils/logger');
+const { execFile } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
+const recordSkill = require("./record");
+const logger = require("../utils/logger");
 
 let googleCast = null;
 try {
-  googleCast = require('../utils/googleCast');
+  googleCast = require("../utils/googleCast");
 } catch (e) {
-  logger.warn('TtsSkill', '未載入 googleCast 模組（如未安裝 castv2-client 則僅使用本機廣播）');
+  logger.warn(
+    "TtsSkill",
+    "未載入 googleCast 模組（如未安裝 castv2-client 則僅使用本機廣播）",
+  );
 }
 
 let lastSpokenText = null;
+let lastSpokenMask = null;
+
+/**
+ * 根據 Bitmask 數值計算要發聲的裝置清單
+ * bit 1 = Mac Studio 本機
+ * bit 2, 4, 8, 16... = .env GOOGLE_CAST_DEVICES 中定義的設備
+ */
+function resolveTargetsByBitmask(mask) {
+  const configuredCast =
+    googleCast && typeof googleCast.parseConfiguredCastDevices === "function"
+      ? googleCast.parseConfiguredCastDevices()
+      : [];
+
+  const playLocal = (mask & 1) !== 0;
+  const castDevices = [];
+  const activeLabels = [];
+
+  if (playLocal) {
+    activeLabels.push("1:Mac Studio 本機");
+  }
+
+  for (const item of configuredCast) {
+    if ((mask & item.bit) !== 0) {
+      castDevices.push(item.name);
+      activeLabels.push(`${item.bit}:${item.name}`);
+    }
+  }
+
+  return {
+    mask,
+    playLocal,
+    castDevices,
+    activeLabels,
+  };
+}
+
+/**
+ * 生成 Bitmask 設備對照速查說明
+ */
+function buildBitmaskHelpText() {
+  const configuredCast =
+    googleCast && typeof googleCast.parseConfiguredCastDevices === "function"
+      ? googleCast.parseConfiguredCastDevices()
+      : [];
+
+  const lines = [
+    "🎛️ *語音廣播 Bitmask 設備編號表*",
+    "• `1`：Mac Studio 本機喇叭 _(預設 `/say`)_",
+    ...configuredCast.map(
+      (d) => `• \`${d.bit}\`：${d.name} _(\`/say${d.bit} 內容\`)_`,
+    ),
+    "",
+    "💡 *疊加組合範例*：",
+    "• `/say 內容` → 僅本機 (`1`)",
+    "• `/say2 內容` → 僅 Baby Room (`2`)",
+    "• `/say3 內容` → 本機 + Baby Room (`1+2=3`)",
+    "• `/say5 內容` → 本機 + Master Room (`1+4=5`)",
+    "• `/say6 內容` → Baby Room + Master Room (`2+4=6`)",
+  ];
+  return lines.join("\n");
+}
 
 function extractSenderMeta(msg) {
-  const platform = msg.platform || (String(msg.chat.id).startsWith('U') ? 'Line' : 'Telegram');
+  const platform =
+    msg.platform || (String(msg.chat.id).startsWith("U") ? "Line" : "Telegram");
   const userId = msg.from ? msg.from.id : msg.chat.id;
-  const firstName = msg.from && msg.from.first_name ? msg.from.first_name : 'Unknown';
-  const username = msg.from && msg.from.username ? ` (@${msg.from.username})` : '';
+  const firstName =
+    msg.from && msg.from.first_name ? msg.from.first_name : "Unknown";
+  const username =
+    msg.from && msg.from.username ? ` (@${msg.from.username})` : "";
 
   return {
     platform,
     userId,
     displayName: `${firstName}${username}`,
-    summaryTag: `【${platform}】${firstName}${username} (ID: \`${userId}\`)`
+    summaryTag: `【${platform}】${firstName}${username} (ID: \`${userId}\`)`,
   };
 }
 
@@ -35,208 +102,319 @@ function synthesizeSpeechFiles(voice, textToSay, rate = null) {
     const tmpMp3 = path.join(os.tmpdir(), `tts_${uid}.mp3`);
 
     const cleanup = () => {
-      [tmpAiff, tmpMp3].forEach(f => {
+      [tmpAiff, tmpMp3].forEach((f) => {
         if (fs.existsSync(f)) {
-          try { fs.unlinkSync(f); } catch (e) {}
+          try {
+            fs.unlinkSync(f);
+          } catch (e) {}
         }
       });
     };
 
     const runSynthesize = (useVoice, langLabel) => {
       const sayArgs = [];
-      if (useVoice) sayArgs.push('-v', useVoice);
-      if (rate) sayArgs.push('-r', String(rate));
-      sayArgs.push('-o', tmpAiff, textToSay);
+      if (useVoice) sayArgs.push("-v", useVoice);
+      if (rate) sayArgs.push("-r", String(rate));
+      sayArgs.push("-o", tmpAiff, textToSay);
 
-      execFile('say', sayArgs, (sayErr) => {
+      execFile("say", sayArgs, (sayErr) => {
         if (sayErr && useVoice) {
-          return runSynthesize(null, '預設語音');
+          return runSynthesize(null, "預設語音");
         }
         if (sayErr) {
           cleanup();
           return reject(sayErr);
         }
 
-        execFile('ffmpeg', ['-y', '-i', tmpAiff, '-ar', '44100', '-ac', '1', '-b:a', '128k', tmpMp3], (ffErr) => {
-          if (ffErr) {
-            return resolve({ localPath: tmpAiff, castPath: null, contentType: 'audio/mp4', langLabel, cleanup });
-          }
-          resolve({ localPath: tmpAiff, castPath: tmpMp3, contentType: 'audio/mpeg', langLabel, cleanup });
-        });
+        execFile(
+          "ffmpeg",
+          [
+            "-y",
+            "-i",
+            tmpAiff,
+            "-ar",
+            "44100",
+            "-ac",
+            "1",
+            "-b:a",
+            "128k",
+            tmpMp3,
+          ],
+          (ffErr) => {
+            if (ffErr) {
+              return resolve({
+                localPath: tmpAiff,
+                castPath: null,
+                contentType: "audio/mp4",
+                langLabel,
+                cleanup,
+              });
+            }
+            resolve({
+              localPath: tmpAiff,
+              castPath: tmpMp3,
+              contentType: "audio/mpeg",
+              langLabel,
+              cleanup,
+            });
+          },
+        );
       });
     };
 
-    runSynthesize(voice, voice === 'Sin-Ji' ? '廣東話' : '英文');
+    runSynthesize(voice, voice === "Sin-Ji" ? "廣東話" : "英文");
   });
 }
 
 function playLocalAudio(filePath) {
   return new Promise((resolve, reject) => {
-    execFile('afplay', [filePath], (err) => {
+    execFile("afplay", [filePath], (err) => {
       if (err) return reject(err);
       resolve();
     });
   });
 }
 
-const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/**
- * 核心廣播功能：先等 Google Cast 連線並進入 PLAYING 就緒狀態，再微調延遲觸發本機 afplay，實現雙端同步無疊聲
- */
-async function broadcastText(bot, msg, textToSay) {
+async function broadcastText(bot, msg, textToSay, customMask = null) {
   const chatId = msg.chat.id;
+  const defaultMask = parseInt(process.env.DEFAULT_SAY_MASK || "1", 10);
+  const targetMask =
+    customMask !== null && !isNaN(customMask) ? customMask : defaultMask;
+
+  if (targetMask <= 0) {
+    return bot.safeSendMessage(chatId, buildBitmaskHelpText(), {
+      parse_mode: "Markdown",
+    });
+  }
+
+  const { playLocal, castDevices, activeLabels } =
+    resolveTargetsByBitmask(targetMask);
+
+  if (!playLocal && castDevices.length === 0) {
+    return bot.safeSendMessage(
+      chatId,
+      `⚠️ 編號 \`${targetMask}\` 沒有對應任何已設定的發聲裝置。\n\n${buildBitmaskHelpText()}`,
+      { parse_mode: "Markdown" },
+    );
+  }
+
   const hasChinese = /[\u4e00-\u9fff]/.test(textToSay);
-  const voice = hasChinese ? 'Sin-Ji' : 'Samantha';
-  // 英文預設將語速調慢至 145 WPM (可透過 .env TTS_EN_RATE 微調)，廣東話維持自然語速
+  const voice = hasChinese ? "Sin-Ji" : "Samantha";
   const speechRate = hasChinese
-    ? (process.env.TTS_ZH_RATE ? parseInt(process.env.TTS_ZH_RATE, 10) : null)
-    : parseInt(process.env.TTS_EN_RATE || '145', 10);
+    ? process.env.TTS_ZH_RATE
+      ? parseInt(process.env.TTS_ZH_RATE, 10)
+      : null
+    : parseInt(process.env.TTS_EN_RATE || "145", 10);
   const senderMeta = extractSenderMeta(msg);
 
   lastSpokenText = textToSay;
-  logger.task(chatId, 'tts', `[${senderMeta.platform}] ${senderMeta.displayName} 執行語音廣播: "${textToSay}"`);
+  lastSpokenMask = targetMask;
+
+  logger.task(
+    chatId,
+    "tts",
+    `[${senderMeta.platform}] ${senderMeta.displayName} 執行 Bitmask=${targetMask} [${activeLabels.join(" + ")}] 廣播: "${textToSay}"`,
+  );
 
   let synthResult;
   try {
     synthResult = await synthesizeSpeechFiles(voice, textToSay, speechRate);
   } catch (err) {
-    logger.error('TtsSkill', '語音合成失敗', err);
+    logger.error("TtsSkill", "語音合成失敗", err);
     return bot.safeSendMessage(chatId, `❌ 廣播失敗: ${err.message}`);
   }
 
   const { localPath, castPath, contentType, langLabel, cleanup } = synthResult;
-  const hasCastTargets = Boolean(googleCast && castPath && (process.env.GOOGLE_CAST_DEVICES || '').trim());
+  const hasCastTargets = Boolean(
+    googleCast && castPath && castDevices.length > 0,
+  );
 
   try {
     let castResult = { broadcasted: 0 };
 
-    if (hasCastTargets) {
+    if (hasCastTargets && playLocal) {
       let resolveReadySignal;
       const readyBarrier = new Promise((resolve) => {
         resolveReadySignal = resolve;
       });
 
       const castPromise = googleCast
-        .broadcastAudioToGoogleCast(castPath, contentType, () => resolveReadySignal())
+        .broadcastAudioToGoogleCast(
+          castPath,
+          contentType,
+          () => resolveReadySignal(),
+          castDevices,
+        )
         .catch((err) => {
-          logger.warn('TtsSkill', `Google Cast 投射異常 (不影響本機播放): ${err.message}`);
+          logger.warn(
+            "TtsSkill",
+            `Google Cast 投射異常 (不影響本機播放): ${err.message}`,
+          );
           resolveReadySignal();
           return { broadcasted: 0 };
         });
 
       await readyBarrier;
 
-      const syncDelayMs = parseInt(process.env.CAST_SYNC_DELAY_MS || '250', 10);
+      const syncDelayMs = parseInt(process.env.CAST_SYNC_DELAY_MS || "250", 10);
       if (syncDelayMs > 0) {
         await sleep(syncDelayMs);
       }
 
       const [, castSettled] = await Promise.allSettled([
         playLocalAudio(localPath),
-        castPromise
+        castPromise,
       ]);
 
-      if (castSettled.status === 'fulfilled' && castSettled.value) {
+      if (castSettled.status === "fulfilled" && castSettled.value) {
         castResult = castSettled.value;
       }
-    } else {
+    } else if (hasCastTargets && !playLocal) {
+      castResult = await googleCast
+        .broadcastAudioToGoogleCast(castPath, contentType, null, castDevices)
+        .catch((err) => {
+          logger.warn("TtsSkill", `指定房間 Cast 投射異常: ${err.message}`);
+          return { broadcasted: 0 };
+        });
+    } else if (playLocal) {
       await playLocalAudio(localPath);
     }
 
-    const castInfo = castResult.broadcasted > 0
-      ? ` + Wi-Fi Cast (${castResult.devices.join(', ')})`
-      : '';
+    const targetSummary = activeLabels.join(" + ");
+    logger.info(
+      "TtsSkill",
+      `廣播 (${langLabel} | Mask:${targetMask} [${targetSummary}]) 成功完成: "${textToSay}"`,
+    );
 
-    logger.info('TtsSkill', `廣播 (${langLabel}${castInfo}) 成功完成: "${textToSay}"`);
+    await bot.safeSendMessage(
+      chatId,
+      `🔊 已廣播 (${langLabel} | [${targetSummary}]): "${textToSay}"`,
+    );
 
-    await bot.safeSendMessage(chatId, `🔊 已廣播 (${langLabel}${castInfo}): "${textToSay}"`);
-
-    if (typeof bot.broadcastToAllowedTelegramUsers === 'function') {
+    if (typeof bot.broadcastToAllowedTelegramUsers === "function") {
       const auditReport =
-        `📢 *語音廣播系統通知 (/say)*\n` +
+        `📢 *語音廣播系統通知 (/say${targetMask === 1 ? "" : targetMask})*\n` +
         `• *平台來源*：${senderMeta.platform}\n` +
         `• *發送用戶*：${senderMeta.displayName} (\`${senderMeta.userId}\`)\n` +
+        `• *發聲裝置*：\`${targetSummary}\`\n` +
         `• *廣播內容*：「${textToSay}」`;
 
-      const excludeId = senderMeta.platform === 'Telegram' ? chatId : null;
-      bot.broadcastToAllowedTelegramUsers(auditReport, { parse_mode: 'Markdown' }, excludeId).catch(err => {
-        logger.error('TtsSkill', '發送 /say 審計通知至白名單用戶失敗', err);
-      });
+      const excludeId = senderMeta.platform === "Telegram" ? chatId : null;
+      bot
+        .broadcastToAllowedTelegramUsers(
+          auditReport,
+          { parse_mode: "Markdown" },
+          excludeId,
+        )
+        .catch((err) => {
+          logger.error("TtsSkill", "發送 /say 審計通知至白名單用戶失敗", err);
+        });
     }
 
-    recordSkill.startRecordTask(bot, msg, null, textToSay, senderMeta).catch(err => {
-      logger.error('TtsSkill', '廣播後連動錄音發生非同步異常', err);
-    });
+    recordSkill
+      .startRecordTask(bot, msg, null, textToSay, senderMeta)
+      .catch((err) => {
+        logger.error("TtsSkill", "廣播後連動錄音發生非同步異常", err);
+      });
   } finally {
     setTimeout(cleanup, 3000);
   }
 }
 
 module.exports = {
-  name: 'TTS Broadcast',
-  description: 'Mac 本地與 Google Cast 語音廣播',
+  name: "TTS Broadcast",
+  description: "Mac 本地與 Google Cast Bitmask 分區語音廣播",
   broadcastText,
   commands: [
     {
-      cmd: 'say',
-      desc: '廣播語音並自動啟動現場錄音 (支援單行 `/say 內容` 或 分步輸入)',
-      regex: /^\/(say|broadcast)(?:\s+(.+))?$/,
+      cmd: "say",
+      desc: "Bitmask 語音廣播 (`/say 內容` 僅本機，`/say2` Baby Room，`/say3` 本機+Baby，`/say0` 查編號表)",
+      regex: /^\/(say|broadcast)(\d+)?(?:\s+(.+))?$/i,
       handler: (bot, msg, match) => {
         const chatId = msg.chat.id;
-        const textToSay = match[2] ? match[2].trim() : null;
+        const maskParam =
+          match[2] !== undefined ? parseInt(match[2], 10) : null;
+        const textToSay = match[3] ? match[3].trim() : null;
 
-        if (textToSay) {
-          broadcastText(bot, msg, textToSay);
-        } else {
-          bot.safeSendMessage(chatId, '🗣️ 請輸入你想廣播嘅字句：', {
-            reply_markup: {
-              force_reply: true,
-              selective: true
-            }
-          }).then((sentMsg) => {
-            const taskId = `reply_${sentMsg.message_id}`;
-
-            const replyListener = (replyMsg) => {
-              if (replyMsg.from.id !== msg.from.id) return;
-              
-              if (replyMsg.text) {
-                const trimmed = replyMsg.text.trim();
-
-                if (trimmed.startsWith('/')) {
-                  bot.unregisterActiveTask(chatId, taskId);
-                  return;
-                }
-
-                bot.unregisterActiveTask(chatId, taskId);
-                broadcastText(bot, replyMsg, trimmed);
-              }
-            };
-
-            bot.onReplyToMessage(chatId, sentMsg.message_id, replyListener);
-
-            bot.registerActiveTask(chatId, taskId, () => {
-              bot.removeListener('message', replyListener);
-              bot.safeSendMessage(chatId, '🛑 語音廣播對話已取消。');
-            });
+        // 輸入 /say0 顯示 Bitmask 編號速查表
+        if (maskParam === 0) {
+          return bot.safeSendMessage(chatId, buildBitmaskHelpText(), {
+            parse_mode: "Markdown",
           });
         }
-      }
+
+        if (textToSay) {
+          broadcastText(bot, msg, textToSay, maskParam);
+        } else {
+          const targetDesc =
+            maskParam !== null
+              ? resolveTargetsByBitmask(maskParam).activeLabels.join(" + ") ||
+                `編號 ${maskParam}`
+              : "1:Mac Studio 本機";
+
+          bot
+            .safeSendMessage(
+              chatId,
+              `🗣️ 請輸入你想廣播嘅字句（目標：\`${targetDesc}\`，輸入 \`/say0\` 可查所有編號）：`,
+              {
+                parse_mode: "Markdown",
+                reply_markup: {
+                  force_reply: true,
+                  selective: true,
+                },
+              },
+            )
+            .then((sentMsg) => {
+              const taskId = `reply_${sentMsg.message_id}`;
+
+              const replyListener = (replyMsg) => {
+                if (replyMsg.from.id !== msg.from.id) return;
+
+                if (replyMsg.text) {
+                  const trimmed = replyMsg.text.trim();
+
+                  if (trimmed.startsWith("/")) {
+                    bot.unregisterActiveTask(chatId, taskId);
+                    return;
+                  }
+
+                  bot.unregisterActiveTask(chatId, taskId);
+                  broadcastText(bot, replyMsg, trimmed, maskParam);
+                }
+              };
+
+              bot.onReplyToMessage(chatId, sentMsg.message_id, replyListener);
+
+              bot.registerActiveTask(chatId, taskId, () => {
+                bot.removeListener("message", replyListener);
+                bot.safeSendMessage(chatId, "🛑 語音廣播對話已取消。");
+              });
+            });
+        }
+      },
     },
     {
-      cmd: 'repeat',
-      desc: '重複廣播上一次嘅語句並啟動現場錄音 (別名: /rep)',
+      cmd: "repeat",
+      desc: "重複廣播上一次嘅語句與相同房間組合並啟動現場錄音 (別名: /rep)",
       regex: /^\/(repeat|rep)$/,
       handler: (bot, msg) => {
         const chatId = msg.chat.id;
 
         if (!lastSpokenText) {
-          return bot.safeSendMessage(chatId, '⚠️ 目前沒有可重複嘅上一次廣播紀錄。');
+          return bot.safeSendMessage(
+            chatId,
+            "⚠️ 目前沒有可重複嘅上一次廣播紀錄。",
+          );
         }
 
-        bot.safeSendMessage(chatId, `🔄 正在重複廣播上一次語句：\n"${lastSpokenText}"`);
-        broadcastText(bot, msg, lastSpokenText);
-      }
-    }
-  ]
+        bot.safeSendMessage(
+          chatId,
+          `🔄 正在重複廣播上一次語句：\n"${lastSpokenText}"`,
+        );
+        broadcastText(bot, msg, lastSpokenText, lastSpokenMask);
+      },
+    },
+  ],
 };

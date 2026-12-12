@@ -11,6 +11,39 @@ const deviceCache = new Map();
 let mediaServer = null;
 let mediaServerPort = null;
 
+/**
+ * 解析 .env 中的 GOOGLE_CAST_DEVICES (支援 "2:Baby Room,4:Master Room" 或純名稱格式)
+ * 回傳: [{ bit: 2, name: 'Baby Room' }, ...]
+ */
+function parseConfiguredCastDevices() {
+  const raw = (process.env.GOOGLE_CAST_DEVICES || "").trim();
+  if (!raw) return [];
+
+  const entries = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const result = [];
+  let autoBit = 2;
+
+  for (const item of entries) {
+    const colonIdx = item.indexOf(":");
+    if (colonIdx > 0) {
+      const bit = parseInt(item.slice(0, colonIdx).trim(), 10);
+      const name = item.slice(colonIdx + 1).trim();
+      if (!isNaN(bit) && bit > 1 && name) {
+        result.push({ bit, name });
+        continue;
+      }
+    }
+    // 向後相容未寫冒號的純名稱設定
+    result.push({ bit: autoBit, name: item });
+    autoBit *= 2;
+  }
+
+  return result;
+}
+
 function getAllLocalLanIps() {
   const interfaces = os.networkInterfaces();
   const ips = [];
@@ -178,9 +211,6 @@ function resolveSingleDnsSdInstance(instanceName) {
   });
 }
 
-/**
- * 第一階段：連線至單一 Cast 設備並以 autoplay: false 預載緩衝音訊，就緒後回傳控制器 (startPlay 與 donePromise)
- */
 function prepareCastDevice(device, mediaUrl, contentType = "audio/mpeg") {
   return new Promise((resolve, reject) => {
     const client = new Client();
@@ -209,12 +239,10 @@ function prepareCastDevice(device, mediaUrl, contentType = "audio/mpeg") {
       }
     };
 
-    // 單台設備握手 + 預載超時上限 4 秒 (避免離線設備拖慢全屋齊發)
     const connectTimeout = setTimeout(() => {
       cleanupClient(new Error(`連接/預載 ${device.name} (${device.ip}) 超時`));
     }, 4000);
 
-    // 播放完成安全上限 45 秒
     let playTimeout = null;
 
     client.connect({ host: device.ip, port: device.port }, () => {
@@ -235,7 +263,6 @@ function prepareCastDevice(device, mediaUrl, contentType = "audio/mpeg") {
           },
         };
 
-        // 先設 autoplay: false 預載入緩衝區，不偷跑發聲
         player.load(media, { autoplay: false }, (loadErr) => {
           clearTimeout(connectTimeout);
           if (loadErr) {
@@ -255,7 +282,6 @@ function prepareCastDevice(device, mediaUrl, contentType = "audio/mpeg") {
             }
           });
 
-          // 回傳齊發觸發函數，等所有設備預載完畢後同一毫秒呼叫
           const startPlay = () => {
             playTimeout = setTimeout(() => {
               cleanupClient(new Error(`播放 ${device.name} 超時`));
@@ -286,26 +312,25 @@ function prepareCastDevice(device, mediaUrl, contentType = "audio/mpeg") {
   });
 }
 
-/**
- * 兩階段全屋齊發廣播：
- * 1. 所有 GOOGLE_CAST_DEVICES 並行預載緩衝 (靜音待命)
- * 2. 全員就緒後同一毫秒齊發 player.play() + 觸發 onReadyToPlay() 同步開啟本機喇叭
- */
 async function broadcastAudioToGoogleCast(
   audioFilePath,
   contentType = "audio/mpeg",
   onReadyToPlay = null,
+  overrideDevices = null,
 ) {
-  const rawDevices = (process.env.GOOGLE_CAST_DEVICES || "").trim();
-  if (!rawDevices) {
-    if (typeof onReadyToPlay === "function") onReadyToPlay();
-    return { broadcasted: 0 };
+  let targetNames = [];
+
+  if (overrideDevices !== null) {
+    targetNames = Array.isArray(overrideDevices)
+      ? overrideDevices.map((d) => String(d).trim()).filter(Boolean)
+      : String(overrideDevices)
+          .split(",")
+          .map((d) => d.trim())
+          .filter(Boolean);
+  } else {
+    targetNames = parseConfiguredCastDevices().map((d) => d.name);
   }
 
-  const targetNames = rawDevices
-    .split(",")
-    .map((d) => d.trim())
-    .filter(Boolean);
   if (targetNames.length === 0) {
     if (typeof onReadyToPlay === "function") onReadyToPlay();
     return { broadcasted: 0 };
@@ -347,7 +372,6 @@ async function broadcastAudioToGoogleCast(
   castMediaMap.set(fileId, { filePath: audioFilePath, contentType });
 
   try {
-    // 第一階段：並行對所有設備執行連線與預載緩衝 (靜音狀態)
     const prepResults = await Promise.allSettled(
       matchedDevices.map((dev) => {
         const localIp = matchLocalIpForTarget(dev.ip);
@@ -374,15 +398,13 @@ async function broadcastAudioToGoogleCast(
       return { broadcasted: 0 };
     }
 
-    // 第二階段：所有已就緒 Cast 設備同一毫秒齊發播放，並通知本機喇叭同步開聲！
     logger.info(
       "GoogleCast",
-      `🔊 全屋同步齊發廣播 -> [${readyControllers.map((c) => c.device.name).join(", ")}]`,
+      `🔊 投射廣播 -> [${readyControllers.map((c) => c.device.name).join(", ")}]`,
     );
     readyControllers.forEach((c) => c.startPlay());
     if (typeof onReadyToPlay === "function") onReadyToPlay();
 
-    // 等待全部設備播放完畢
     const playResults = await Promise.allSettled(
       readyControllers.map((c) => c.donePromise),
     );
@@ -402,7 +424,7 @@ async function broadcastAudioToGoogleCast(
   }
 }
 
-if ((process.env.GOOGLE_CAST_DEVICES || "").trim()) {
+if (parseConfiguredCastDevices().length > 0) {
   setTimeout(() => {
     ensureCastMediaServer();
     scanDevicesViaMacDnsSd().catch(() => {});
@@ -412,4 +434,5 @@ if ((process.env.GOOGLE_CAST_DEVICES || "").trim()) {
 module.exports = {
   broadcastAudioToGoogleCast,
   scanDevicesViaMacDnsSd,
+  parseConfiguredCastDevices,
 };
