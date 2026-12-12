@@ -179,47 +179,49 @@ function resolveSingleDnsSdInstance(instanceName) {
 }
 
 /**
- * 透過 CastV2 協議將音訊 URL 推播至單一設備，並於設備開始播放 (PLAYING) 時觸發 onPlaybackStarted 同步信號
+ * 第一階段：連線至單一 Cast 設備並以 autoplay: false 預載緩衝音訊，就緒後回傳控制器 (startPlay 與 donePromise)
  */
-function castAudioUrlToDevice(
-  device,
-  mediaUrl,
-  contentType = "audio/mpeg",
-  onPlaybackStarted = null,
-) {
+function prepareCastDevice(device, mediaUrl, contentType = "audio/mpeg") {
   return new Promise((resolve, reject) => {
     const client = new Client();
-    let settled = false;
-    let startedSignaled = false;
+    let isClosed = false;
+    let isPrepared = false;
+    let resolveFinished;
+    let rejectFinished;
 
-    const triggerStartSignal = () => {
-      if (!startedSignaled) {
-        startedSignaled = true;
-        if (typeof onPlaybackStarted === "function") onPlaybackStarted();
-      }
-    };
+    const donePromise = new Promise((res, rej) => {
+      resolveFinished = res;
+      rejectFinished = rej;
+    });
 
-    const finish = (err) => {
-      if (settled) return;
-      settled = true;
-      triggerStartSignal();
+    const cleanupClient = (err) => {
+      if (isClosed) return;
+      isClosed = true;
       try {
         client.close();
       } catch (e) {}
-      if (err) reject(err);
-      else resolve();
+      if (!isPrepared) {
+        reject(err || new Error(`設備 ${device.name} 預載失敗`));
+      } else if (err) {
+        rejectFinished(err);
+      } else {
+        resolveFinished();
+      }
     };
 
-    // 長句安全超時上限 45 秒，避免長語音講到一半被斷開
-    const timeoutTimer = setTimeout(() => {
-      finish(new Error(`連接或播放 ${device.name} (${device.ip}) 超時`));
-    }, 45000);
+    // 單台設備握手 + 預載超時上限 4 秒 (避免離線設備拖慢全屋齊發)
+    const connectTimeout = setTimeout(() => {
+      cleanupClient(new Error(`連接/預載 ${device.name} (${device.ip}) 超時`));
+    }, 4000);
+
+    // 播放完成安全上限 45 秒
+    let playTimeout = null;
 
     client.connect({ host: device.ip, port: device.port }, () => {
       client.launch(DefaultMediaReceiver, (err, player) => {
         if (err) {
-          clearTimeout(timeoutTimer);
-          return finish(err);
+          clearTimeout(connectTimeout);
+          return cleanupClient(err);
         }
 
         const media = {
@@ -233,47 +235,61 @@ function castAudioUrlToDevice(
           },
         };
 
-        player.load(media, { autoplay: true }, (loadErr) => {
+        // 先設 autoplay: false 預載入緩衝區，不偷跑發聲
+        player.load(media, { autoplay: false }, (loadErr) => {
+          clearTimeout(connectTimeout);
           if (loadErr) {
-            clearTimeout(timeoutTimer);
-            return finish(loadErr);
+            return cleanupClient(loadErr);
           }
 
-          logger.info(
-            "GoogleCast",
-            `🔊 已連接並載入串流至 [${device.name}] (${device.ip})`,
-          );
+          isPrepared = true;
 
           player.on("status", (status) => {
-            if (!status) return;
-            // 當 Chromecast 真正進入 PLAYING 狀態時，立刻通知本機喇叭同步開聲！
-            if (status.playerState === "PLAYING") {
-              triggerStartSignal();
-            }
             if (
+              status &&
               status.playerState === "IDLE" &&
               status.idleReason === "FINISHED"
             ) {
-              clearTimeout(timeoutTimer);
-              finish(null);
+              if (playTimeout) clearTimeout(playTimeout);
+              cleanupClient(null);
             }
           });
 
-          // 備援：若狀態事件延遲，load 成功後 350ms 亦觸發同步信號
-          setTimeout(triggerStartSignal, 350);
+          // 回傳齊發觸發函數，等所有設備預載完畢後同一毫秒呼叫
+          const startPlay = () => {
+            playTimeout = setTimeout(() => {
+              cleanupClient(new Error(`播放 ${device.name} 超時`));
+            }, 45000);
+
+            player.play((playErr) => {
+              if (playErr) {
+                if (playTimeout) clearTimeout(playTimeout);
+                cleanupClient(playErr);
+              }
+            });
+          };
+
+          resolve({
+            device,
+            startPlay,
+            donePromise,
+          });
         });
       });
     });
 
     client.on("error", (err) => {
-      clearTimeout(timeoutTimer);
-      finish(err);
+      clearTimeout(connectTimeout);
+      if (playTimeout) clearTimeout(playTimeout);
+      cleanupClient(err);
     });
   });
 }
 
 /**
- * 將本地 MP3 音訊檔推播至所有 GOOGLE_CAST_DEVICES，並支援 onReadyToPlay 同步起播回調
+ * 兩階段全屋齊發廣播：
+ * 1. 所有 GOOGLE_CAST_DEVICES 並行預載緩衝 (靜音待命)
+ * 2. 全員就緒後同一毫秒齊發 player.play() + 觸發 onReadyToPlay() 同步開啟本機喇叭
  */
 async function broadcastAudioToGoogleCast(
   audioFilePath,
@@ -330,47 +346,56 @@ async function broadcastAudioToGoogleCast(
   const fileId = `cast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.${ext}`;
   castMediaMap.set(fileId, { filePath: audioFilePath, contentType });
 
-  let readyFired = false;
-  const fireOnceReady = () => {
-    if (!readyFired) {
-      readyFired = true;
-      if (typeof onReadyToPlay === "function") onReadyToPlay();
-    }
-  };
-
-  // 安全保底：最多等 3 秒 Cast 握手，逾時亦先讓本機開聲
-  const fallbackReadyTimer = setTimeout(fireOnceReady, 3000);
-
   try {
-    const results = await Promise.allSettled(
+    // 第一階段：並行對所有設備執行連線與預載緩衝 (靜音狀態)
+    const prepResults = await Promise.allSettled(
       matchedDevices.map((dev) => {
         const localIp = matchLocalIpForTarget(dev.ip);
         const mediaUrl = `http://${localIp}:${port}/${fileId}`;
-        return castAudioUrlToDevice(dev, mediaUrl, contentType, () => {
-          clearTimeout(fallbackReadyTimer);
-          fireOnceReady();
-        });
+        return prepareCastDevice(dev, mediaUrl, contentType);
       }),
     );
 
-    const successCount = results.filter((r) => r.status === "fulfilled").length;
-    results.forEach((r, idx) => {
-      if (r.status === "rejected") {
+    const readyControllers = [];
+    prepResults.forEach((r, idx) => {
+      if (r.status === "fulfilled") {
+        readyControllers.push(r.value);
+      } else {
         logger.warn(
           "GoogleCast",
-          `投射至 [${matchedDevices[idx].name}] 失敗: ${r.reason?.message}`,
+          `設備 [${matchedDevices[idx].name}] 預載略過: ${r.reason?.message}`,
         );
         deviceCache.delete(matchedDevices[idx].name.toLowerCase());
       }
     });
 
+    if (readyControllers.length === 0) {
+      if (typeof onReadyToPlay === "function") onReadyToPlay();
+      return { broadcasted: 0 };
+    }
+
+    // 第二階段：所有已就緒 Cast 設備同一毫秒齊發播放，並通知本機喇叭同步開聲！
+    logger.info(
+      "GoogleCast",
+      `🔊 全屋同步齊發廣播 -> [${readyControllers.map((c) => c.device.name).join(", ")}]`,
+    );
+    readyControllers.forEach((c) => c.startPlay());
+    if (typeof onReadyToPlay === "function") onReadyToPlay();
+
+    // 等待全部設備播放完畢
+    const playResults = await Promise.allSettled(
+      readyControllers.map((c) => c.donePromise),
+    );
+    const successCount = playResults.filter(
+      (r) => r.status === "fulfilled",
+    ).length;
+
     return {
       broadcasted: successCount,
-      devices: matchedDevices.map((d) => d.name),
+      devices: readyControllers.map((c) => c.device.name),
     };
   } finally {
-    clearTimeout(fallbackReadyTimer);
-    fireOnceReady();
+    if (typeof onReadyToPlay === "function") onReadyToPlay();
     setTimeout(() => {
       castMediaMap.delete(fileId);
     }, 5000);
