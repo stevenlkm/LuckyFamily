@@ -1,12 +1,22 @@
 const { execFile } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+const os = require("os");
 const recordSkill = require("./record");
 const logger = require("../utils/logger");
 
+let googleCast = null;
+try {
+  googleCast = require("../utils/googleCast");
+} catch (e) {
+  logger.warn(
+    "TtsSkill",
+    "未載入 googleCast 模組（如未安裝 castv2-client 則僅使用本機廣播）",
+  );
+}
+
 let lastSpokenText = null;
 
-/**
- * 提取發送者身份與平台標籤
- */
 function extractSenderMeta(msg) {
   const platform =
     msg.platform || (String(msg.chat.id).startsWith("U") ? "Line" : "Telegram");
@@ -25,78 +35,78 @@ function extractSenderMeta(msg) {
 }
 
 /**
- * 自動查詢 `say -a '?'` 將中文/英文裝置名稱解析為純數字 AudioDeviceID，
- * 徹底避開 macOS 原生 `say -a` 傳入中文字串時觸發 NSTaggedPointerString 越界 Crash 的系統 Bug。
+ * 利用 macOS 原生 `say -o` 生成 AIFF，並用 `afconvert` 轉碼為標準 AAC (.m4a)
+ * 同時供本機 afplay 與 Wi-Fi Google Cast 設備完美解碼播放
  */
-function resolveAudioDevices(deviceList) {
-  return new Promise((resolve) => {
-    const needsLookup = deviceList.some((d) => d && !/^\d+$/.test(d));
-    if (!needsLookup) {
-      return resolve(deviceList);
-    }
+function synthesizeSpeechFiles(voice, textToSay) {
+  return new Promise((resolve, reject) => {
+    const uid = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const tmpAiff = path.join(os.tmpdir(), `tts_${uid}.aiff`);
+    const tmpM4a = path.join(os.tmpdir(), `tts_${uid}.m4a`);
 
-    execFile("say", ["-a", "?"], { timeout: 5000 }, (err, stdout, stderr) => {
-      const output = `${stdout || ""}\n${stderr || ""}`;
-      if (err && !output.trim()) {
-        return resolve(deviceList);
-      }
-
-      // 解析每行格式，例如: "  72 Mac Studio喇叭" -> { id: "72", name: "Mac Studio喇叭" }
-      const parsedDevices = [];
-      output.split("\n").forEach((line) => {
-        const match = line.trim().match(/^(\d+)\s+(.+)$/);
-        if (match) {
-          parsedDevices.push({ id: match[1], name: match[2].trim() });
+    const cleanup = () => {
+      [tmpAiff, tmpM4a].forEach((f) => {
+        if (fs.existsSync(f)) {
+          try {
+            fs.unlinkSync(f);
+          } catch (e) {}
         }
       });
+    };
 
-      const resolved = deviceList.map((target) => {
-        if (!target || /^\d+$/.test(target)) return target;
-        const found = parsedDevices.find(
-          (d) =>
-            d.name === target ||
-            d.name.toLowerCase().includes(target.toLowerCase()),
+    const runSynthesize = (useVoice, langLabel) => {
+      const sayArgs = useVoice
+        ? ["-v", useVoice, "-o", tmpAiff, textToSay]
+        : ["-o", tmpAiff, textToSay];
+      execFile("say", sayArgs, (sayErr) => {
+        if (sayErr && useVoice) {
+          return runSynthesize(null, "預設語音");
+        }
+        if (sayErr) {
+          cleanup();
+          return reject(sayErr);
+        }
+
+        // 轉碼為 AAC M4A (Google Cast 原生支援格式)
+        execFile(
+          "afconvert",
+          ["-f", "m4af", "-d", "aac", tmpAiff, tmpM4a],
+          (convErr) => {
+            if (convErr) {
+              // 若轉碼失敗仍保留 AIFF 供本機播放
+              return resolve({
+                localPath: tmpAiff,
+                castPath: null,
+                langLabel,
+                cleanup,
+              });
+            }
+            resolve({
+              localPath: tmpAiff,
+              castPath: tmpM4a,
+              langLabel,
+              cleanup,
+            });
+          },
         );
-        return found ? found.id : target;
       });
+    };
 
-      resolve(resolved);
-    });
+    runSynthesize(voice, voice === "Sin-Ji" ? "廣東話" : "英文");
   });
 }
 
-/**
- * 執行單一音訊裝置的 say 播報
- */
-function playSayOnDevice(device, voice, textToSay) {
+function playLocalAudio(filePath) {
   return new Promise((resolve, reject) => {
-    const args = [];
-    if (device) {
-      args.push("-a", String(device));
-    }
-    args.push("-v", voice, textToSay);
-
-    execFile("say", args, (error) => {
-      if (error) {
-        logger.warn(
-          "TtsSkill",
-          `裝置 [${device || "預設"}] 使用語音 ${voice} 失敗: ${error.message}`,
-        );
-        if (!device) {
-          return execFile("say", [textToSay], (fallbackErr) => {
-            if (fallbackErr) return reject(fallbackErr);
-            resolve();
-          });
-        }
-        return reject(error);
-      }
+    execFile("afplay", [filePath], (err) => {
+      if (err) return reject(err);
       resolve();
     });
   });
 }
 
 /**
- * 核心廣播功能 (支援 TTS_AUDIO_DEVICES 多裝置同時並行播報，自動轉為數字 ID 防止中文裝置名 Crash)
+ * 核心廣播功能：Mac Studio 本機喇叭 + Wi-Fi Google Cast (Baby Room) 雙通道並行播報
  */
 async function broadcastText(bot, msg, textToSay) {
   const chatId = msg.chat.id;
@@ -104,86 +114,95 @@ async function broadcastText(bot, msg, textToSay) {
   const voice = hasChinese ? "Sin-Ji" : "Samantha";
   const senderMeta = extractSenderMeta(msg);
 
-  const rawDevices = (
-    process.env.TTS_AUDIO_DEVICES ||
-    process.env.TTS_AUDIO_DEVICE ||
-    ""
-  ).trim();
-  const rawList = rawDevices
-    ? rawDevices
-        .split(",")
-        .map((d) => d.trim())
-        .filter((d) => d.length > 0)
-    : [""];
-
-  const deviceList = await resolveAudioDevices(rawList);
-
   lastSpokenText = textToSay;
-  const deviceLabel = rawDevices
-    ? ` [目標裝置: ${rawList.join(" + ")} -> ID: ${deviceList.join(",")}]`
-    : "";
   logger.task(
     chatId,
     "tts",
-    `[${senderMeta.platform}] ${senderMeta.displayName} 執行 say 語音廣播${deviceLabel}: "${textToSay}"`,
+    `[${senderMeta.platform}] ${senderMeta.displayName} 執行語音廣播: "${textToSay}"`,
   );
 
-  // 並行向所有指定裝置發送 say 指令，實現 Mac Studio 喇叭 + Baby Room 同步廣播
-  const results = await Promise.allSettled(
-    deviceList.map((dev) => playSayOnDevice(dev, voice, textToSay)),
-  );
+  let synthResult;
+  try {
+    synthResult = await synthesizeSpeechFiles(voice, textToSay);
+  } catch (err) {
+    logger.error("TtsSkill", "語音合成失敗", err);
+    return bot.safeSendMessage(chatId, `❌ 廣播失敗: ${err.message}`);
+  }
 
-  const anySuccess = results.some((r) => r.status === "fulfilled");
+  const { localPath, castPath, langLabel, cleanup } = synthResult;
 
-  if (!anySuccess) {
-    try {
-      await playSayOnDevice("", voice, textToSay);
-    } catch (finalErr) {
-      logger.error("TtsSkill", "say 指令徹底廣播失敗", finalErr);
-      return bot.safeSendMessage(chatId, `❌ 廣播失敗: ${finalErr.message}`);
+  try {
+    // 並行執行：Mac Studio 本機喇叭播放 + Wi-Fi Google Cast 推播至 Baby Room
+    const tasks = [playLocalAudio(localPath)];
+
+    if (googleCast && castPath && process.env.GOOGLE_CAST_DEVICES) {
+      tasks.push(
+        googleCast
+          .broadcastAudioToGoogleCast(castPath, "audio/mp4")
+          .catch((err) => {
+            logger.warn(
+              "TtsSkill",
+              `Google Cast 投射異常 (不影響本機播放): ${err.message}`,
+            );
+            return { broadcasted: 0 };
+          }),
+      );
     }
-  }
 
-  const langName = hasChinese ? "廣東話" : "英文";
-  logger.info("TtsSkill", `廣播 (${langName}) 成功完成: "${textToSay}"`);
+    const results = await Promise.allSettled(tasks);
+    const castInfo =
+      results[1] &&
+      results[1].status === "fulfilled" &&
+      results[1].value?.broadcasted > 0
+        ? ` + Wi-Fi Cast (${results[1].value.devices.join(", ")})`
+        : "";
 
-  // 1. 回覆發起指令的原用戶
-  await bot.safeSendMessage(
-    chatId,
-    `🔊 已在 Mac Studio 廣播 (${langName}): "${textToSay}"`,
-  );
+    logger.info(
+      "TtsSkill",
+      `廣播 (${langLabel}${castInfo}) 成功完成: "${textToSay}"`,
+    );
 
-  // 2. 向其他 ALLOWED_TELEGRAM_IDS 彙報誰在哪個平台講了什麼 (排除發送者本人)
-  if (typeof bot.broadcastToAllowedTelegramUsers === "function") {
-    const auditReport =
-      `📢 *語音廣播系統通知 (/say)*\n` +
-      `• *平台來源*：${senderMeta.platform}\n` +
-      `• *發送用戶*：${senderMeta.displayName} (\`${senderMeta.userId}\`)\n` +
-      `• *廣播內容*：「${textToSay}」`;
+    // 1. 回覆發起指令的原用戶
+    await bot.safeSendMessage(
+      chatId,
+      `🔊 已廣播 (${langLabel}${castInfo}): "${textToSay}"`,
+    );
 
-    const excludeId = senderMeta.platform === "Telegram" ? chatId : null;
-    bot
-      .broadcastToAllowedTelegramUsers(
-        auditReport,
-        { parse_mode: "Markdown" },
-        excludeId,
-      )
+    // 2. 向其他 ALLOWED_TELEGRAM_IDS 彙報誰在哪個平台講了什麼 (排除發送者本人)
+    if (typeof bot.broadcastToAllowedTelegramUsers === "function") {
+      const auditReport =
+        `📢 *語音廣播系統通知 (/say)*\n` +
+        `• *平台來源*：${senderMeta.platform}\n` +
+        `• *發送用戶*：${senderMeta.displayName} (\`${senderMeta.userId}\`)\n` +
+        `• *廣播內容*：「${textToSay}」`;
+
+      const excludeId = senderMeta.platform === "Telegram" ? chatId : null;
+      bot
+        .broadcastToAllowedTelegramUsers(
+          auditReport,
+          { parse_mode: "Markdown" },
+          excludeId,
+        )
+        .catch((err) => {
+          logger.error("TtsSkill", "發送 /say 審計通知至白名單用戶失敗", err);
+        });
+    }
+
+    // 3. 非同步獨立連動現場錄音與 AI 分析
+    recordSkill
+      .startRecordTask(bot, msg, null, textToSay, senderMeta)
       .catch((err) => {
-        logger.error("TtsSkill", "發送 /say 審計通知至白名單用戶失敗", err);
+        logger.error("TtsSkill", "廣播後連動錄音發生非同步異常", err);
       });
+  } finally {
+    // 延遲 3 秒清理暫存音訊檔，確保 Google Cast 設備已完成串流讀取
+    setTimeout(cleanup, 3000);
   }
-
-  // 3. 非同步獨立連動現場錄音與 AI 分析
-  recordSkill
-    .startRecordTask(bot, msg, null, textToSay, senderMeta)
-    .catch((err) => {
-      logger.error("TtsSkill", "廣播後連動錄音發生非同步異常", err);
-    });
 }
 
 module.exports = {
   name: "TTS Broadcast",
-  description: "Mac 本地語音廣播",
+  description: "Mac 本地與 Google Cast 語音廣播",
   broadcastText,
   commands: [
     {
