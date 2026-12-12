@@ -1,17 +1,19 @@
 const http = require("http");
 const os = require("os");
 const fs = require("fs");
+const { execFile } = require("child_process");
 const { Client, DefaultMediaReceiver } = require("castv2-client");
-const { Bonjour } = require("bonjour-service");
 const logger = require("./logger");
 
 const castMediaMap = new Map();
+// 快取已探索到的 Google Cast 設備: Map<lowercaseName, { name, ip, port, updatedAt }>
+const deviceCache = new Map();
+
 let mediaServer = null;
 let mediaServerPort = null;
 
 /**
- * 取得 Mac Studio 所有活躍的區網 (LAN / Wi-Fi) IPv4 網卡位址
- * 支援同時連接 10GB LAN (主路由) 與 Wi-Fi (Google Wifi IOT 網絡) 的雙網卡環境
+ * 取得 Mac Studio 所有活躍 IPv4 網卡位址 (同時包含 10GB LAN 與 Google Wifi Wi-Fi)
  */
 function getAllLocalLanIps() {
   const interfaces = os.networkInterfaces();
@@ -23,12 +25,32 @@ function getAllLocalLanIps() {
       }
     }
   }
-  return ips.length > 0 ? ips : [{ name: "lo0", address: "127.0.0.1" }];
+  return ips;
 }
 
 /**
- * 啟動區網臨時 HTTP 音訊串流伺服器 (監聽 0.0.0.0 同時服務 LAN 與 Wi-Fi 網段)
+ * 根據目標 Cast 設備的 IP (例如 192.168.86.25)，自動匹配 Mac Studio 同一子網段的本機網卡 IP
  */
+function matchLocalIpForTarget(targetIp) {
+  const lanIps = getAllLocalLanIps();
+  if (lanIps.length === 0) return "127.0.0.1";
+
+  const targetPrefix = targetIp.split(".").slice(0, 3).join(".");
+  const sameSubnet = lanIps.find((i) =>
+    i.address.startsWith(targetPrefix + "."),
+  );
+  if (sameSubnet) return sameSubnet.address;
+
+  // 若子網遮罩較寬 (/16)，比對前兩段
+  const targetPrefix16 = targetIp.split(".").slice(0, 2).join(".");
+  const sameSubnet16 = lanIps.find((i) =>
+    i.address.startsWith(targetPrefix16 + "."),
+  );
+  if (sameSubnet16) return sameSubnet16.address;
+
+  return lanIps[0].address;
+}
+
 function ensureCastMediaServer() {
   if (mediaServer && mediaServerPort) return mediaServerPort;
 
@@ -47,6 +69,7 @@ function ensureCastMediaServer() {
       "Content-Type": entry.contentType,
       "Content-Length": stat.size,
       "Accept-Ranges": "bytes",
+      "Cache-Control": "no-cache",
     });
     fs.createReadStream(entry.filePath).pipe(res);
   });
@@ -63,70 +86,112 @@ function ensureCastMediaServer() {
 }
 
 /**
- * 同時在所有網卡介面 (10GB LAN + Google Wifi) 掃描指定名稱的 Google Cast 裝置
- * 並綁定對應子網的本機 IP，確保跨網卡裝置能直接抓取音訊串流
+ * 使用 macOS 系統原生 `dns-sd` 指令掃描所有網卡介面 (10GB LAN + Wi-Fi) 的 Google Cast 設備
  */
-function discoverCastDevices(targetNames) {
+function scanDevicesViaMacDnsSd() {
   return new Promise((resolve) => {
-    const lanIfaces = getAllLocalLanIps();
-    const foundDevices = [];
-    const normalizedTargets = targetNames
-      .map((n) => n.trim().toLowerCase())
-      .filter(Boolean);
-    const instances = [];
+    const instances = new Set();
+    const browseProc = execFile("dns-sd", ["-B", "_googlecast._tcp", "local."]);
 
-    lanIfaces.forEach((iface) => {
-      try {
-        const bonjour = new Bonjour({ interface: iface.address });
-        const browser = bonjour.find({ type: "googlecast" }, (service) => {
-          const friendlyName =
-            service.txt && service.txt.fn ? service.txt.fn : service.name;
-          const hostIp =
-            (service.addresses || []).find((ip) =>
-              /^\d+\.\d+\.\d+\.\d+$/.test(ip),
-            ) || service.referer?.address;
-
-          if (friendlyName && hostIp) {
-            const isMatch = normalizedTargets.some(
-              (t) =>
-                friendlyName.toLowerCase() === t ||
-                friendlyName.toLowerCase().includes(t),
-            );
-            if (isMatch && !foundDevices.some((d) => d.ip === hostIp)) {
-              foundDevices.push({
-                name: friendlyName,
-                ip: hostIp,
-                port: service.port || 8009,
-                localIp: iface.address, // 記錄發現該設備的本機網卡 IP (例如 Wi-Fi 網段 IP)
-              });
-            }
-          }
-        });
-        instances.push({ bonjour, browser });
-      } catch (e) {
-        logger.warn(
-          "GoogleCast",
-          `網卡 ${iface.name} (${iface.address}) mDNS 掃描初始化略過: ${e.message}`,
+    browseProc.stdout.on("data", (data) => {
+      const lines = data.toString().split("\n");
+      for (const line of lines) {
+        // 格式範例: 20:55:01.123  Add  3  14 local.  _googlecast._tcp.  Google-Wifi-xxx
+        const match = line.match(
+          /Add\s+\d+\s+\d+\s+local\.\s+_googlecast\._tcp\.\s+(.+)$/,
         );
+        if (match && match[1]) {
+          instances.add(match[1].trim());
+        }
+      }
+    });
+
+    setTimeout(async () => {
+      try {
+        browseProc.kill("SIGKILL");
+      } catch (e) {}
+
+      for (const instName of instances) {
+        await resolveSingleDnsSdInstance(instName);
+      }
+      resolve(Array.from(deviceCache.values()));
+    }, 2500);
+  });
+}
+
+function resolveSingleDnsSdInstance(instanceName) {
+  return new Promise((resolve) => {
+    const proc = execFile("dns-sd", [
+      "-L",
+      instanceName,
+      "_googlecast._tcp",
+      "local.",
+    ]);
+    let output = "";
+
+    proc.stdout.on("data", (d) => {
+      output += d.toString();
+      if (output.includes("can be reached at")) {
+        try {
+          proc.kill("SIGKILL");
+        } catch (e) {}
       }
     });
 
     setTimeout(() => {
-      instances.forEach(({ bonjour, browser }) => {
-        try {
-          browser.stop();
-          bonjour.destroy();
-        } catch (e) {}
-      });
-      resolve(foundDevices);
-    }, 3500);
+      try {
+        proc.kill("SIGKILL");
+      } catch (e) {}
+
+      // 提取 friendly name (fn=Baby Room) 與主機名稱/端口 (can be reached at xxx.local.:8009)
+      const fnMatch = output.match(/fn=([^\s\\]+(?:\s+[^\s\\=]+)*)/);
+      const hostMatch = output.match(/can be reached at\s+([^\s:]+):(\d+)/);
+
+      if (hostMatch) {
+        const hostname = hostMatch[1].replace(/\.$/, "");
+        const port = parseInt(hostMatch[2], 10) || 8009;
+        const friendlyName = fnMatch
+          ? fnMatch[1].replace(/\\032/g, " ").trim()
+          : instanceName;
+
+        // 透過 dns-sd -G v4 解析對應 IPv4 位址
+        const ipProc = execFile("dns-sd", ["-G", "v4", hostname]);
+        let ipOut = "";
+        ipProc.stdout.on("data", (chunk) => {
+          ipOut += chunk.toString();
+          const ipMatch = ipOut.match(/(\d+\.\d+\.\d+\.\d+)/);
+          if (ipMatch && ipMatch[1] !== "0.0.0.0") {
+            try {
+              ipProc.kill("SIGKILL");
+            } catch (e) {}
+            deviceCache.set(friendlyName.toLowerCase(), {
+              name: friendlyName,
+              ip: ipMatch[1],
+              port,
+              updatedAt: Date.now(),
+            });
+            logger.info(
+              "GoogleCast",
+              `✅ 已探索並快取設備: [${friendlyName}] -> ${ipMatch[1]}:${port}`,
+            );
+            resolve();
+          }
+        });
+
+        setTimeout(() => {
+          try {
+            ipProc.kill("SIGKILL");
+          } catch (e) {}
+          resolve();
+        }, 1500);
+      } else {
+        resolve();
+      }
+    }, 1500);
   });
 }
 
-/**
- * 透過 CastV2 協議將音訊 URL 推播至單一 Google Cast 設備播放
- */
-function castAudioUrlToDevice(device, mediaUrl, contentType = "audio/mp4") {
+function castAudioUrlToDevice(device, mediaUrl, contentType = "audio/mpeg") {
   return new Promise((resolve, reject) => {
     const client = new Client();
     let settled = false;
@@ -142,8 +207,8 @@ function castAudioUrlToDevice(device, mediaUrl, contentType = "audio/mp4") {
     };
 
     const timeoutTimer = setTimeout(() => {
-      finish(new Error(`連接 ${device.name} (${device.ip}) 超時`));
-    }, 15000);
+      finish(new Error(`連接或播放 ${device.name} (${device.ip}) 超時`));
+    }, 12000);
 
     client.connect({ host: device.ip, port: device.port }, () => {
       client.launch(DefaultMediaReceiver, (err, player) => {
@@ -171,7 +236,7 @@ function castAudioUrlToDevice(device, mediaUrl, contentType = "audio/mp4") {
 
           logger.info(
             "GoogleCast",
-            `🔊 已透過 Wi-Fi 投射語音至 [${device.name}] (${device.ip}) <- 串流源 ${device.localIp}`,
+            `🔊 已透過 Wi-Fi 投射語音至 [${device.name}] (${device.ip}) <- 串流源 ${mediaUrl}`,
           );
 
           player.on("status", (status) => {
@@ -195,12 +260,9 @@ function castAudioUrlToDevice(device, mediaUrl, contentType = "audio/mp4") {
   });
 }
 
-/**
- * 將本地 M4A/MP3 音訊檔同時推播至 .env 設定的所有 GOOGLE_CAST_DEVICES
- */
 async function broadcastAudioToGoogleCast(
   audioFilePath,
-  contentType = "audio/mp4",
+  contentType = "audio/mpeg",
 ) {
   const rawDevices = (process.env.GOOGLE_CAST_DEVICES || "").trim();
   if (!rawDevices) return { broadcasted: 0 };
@@ -212,30 +274,65 @@ async function broadcastAudioToGoogleCast(
   if (targetNames.length === 0) return { broadcasted: 0 };
 
   const port = ensureCastMediaServer();
-  const fileId = `cast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.m4a`;
 
+  // 先從快取尋找匹配設備；若快取尚未建立則立即執行一次全網卡掃描
+  let matchedDevices = [];
+  const findFromCache = () => {
+    const list = [];
+    for (const target of targetNames) {
+      const tLow = target.toLowerCase();
+      for (const [key, dev] of deviceCache.entries()) {
+        if (key === tLow || key.includes(tLow)) {
+          if (!list.some((d) => d.ip === dev.ip)) list.push(dev);
+        }
+      }
+    }
+    return list;
+  };
+
+  matchedDevices = findFromCache();
+  if (matchedDevices.length < targetNames.length) {
+    await scanDevicesViaMacDnsSd();
+    matchedDevices = findFromCache();
+  }
+
+  if (matchedDevices.length === 0) {
+    logger.warn(
+      "GoogleCast",
+      `所有網卡區網內均找不到符合 [${targetNames.join(", ")}] 的 Google Cast 設備`,
+    );
+    return { broadcasted: 0 };
+  }
+
+  const ext = contentType === "audio/mpeg" ? "mp3" : "m4a";
+  const fileId = `cast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.${ext}`;
   castMediaMap.set(fileId, { filePath: audioFilePath, contentType });
 
   try {
-    const devices = await discoverCastDevices(targetNames);
-    if (devices.length === 0) {
-      logger.warn(
-        "GoogleCast",
-        `所有網卡區網內均找不到符合 [${targetNames.join(", ")}] 的 Google Cast 設備`,
-      );
-      return { broadcasted: 0 };
-    }
-
     const results = await Promise.allSettled(
-      devices.map((dev) => {
-        // 為每個設備自動配對同網段的本機 IP 作為串流 URL
-        const mediaUrl = `http://${dev.localIp}:${port}/${fileId}`;
+      matchedDevices.map((dev) => {
+        const localIp = matchLocalIpForTarget(dev.ip);
+        const mediaUrl = `http://${localIp}:${port}/${fileId}`;
         return castAudioUrlToDevice(dev, mediaUrl, contentType);
       }),
     );
 
     const successCount = results.filter((r) => r.status === "fulfilled").length;
-    return { broadcasted: successCount, devices: devices.map((d) => d.name) };
+    results.forEach((r, idx) => {
+      if (r.status === "rejected") {
+        logger.warn(
+          "GoogleCast",
+          `投射至 [${matchedDevices[idx].name}] 失敗: ${r.reason?.message}`,
+        );
+        // 若快取 IP 失效，清除該項以便下次自動重新掃描
+        deviceCache.delete(matchedDevices[idx].name.toLowerCase());
+      }
+    });
+
+    return {
+      broadcasted: successCount,
+      devices: matchedDevices.map((d) => d.name),
+    };
   } finally {
     setTimeout(() => {
       castMediaMap.delete(fileId);
@@ -243,6 +340,15 @@ async function broadcastAudioToGoogleCast(
   }
 }
 
+// 模組載入後 2 秒自動預熱掃描全網卡 Cast 設備並快取 IP，確保首次 /say 零延遲
+if ((process.env.GOOGLE_CAST_DEVICES || "").trim()) {
+  setTimeout(() => {
+    ensureCastMediaServer();
+    scanDevicesViaMacDnsSd().catch(() => {});
+  }, 2000);
+}
+
 module.exports = {
   broadcastAudioToGoogleCast,
+  scanDevicesViaMacDnsSd,
 };

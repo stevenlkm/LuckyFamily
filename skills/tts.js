@@ -35,17 +35,17 @@ function extractSenderMeta(msg) {
 }
 
 /**
- * 利用 macOS 原生 `say -o` 生成 AIFF，並用 `afconvert` 轉碼為標準 AAC (.m4a)
- * 同時供本機 afplay 與 Wi-Fi Google Cast 設備完美解碼播放
+ * 利用 macOS 原生 `say -o` 生成 AIFF，並用 `ffmpeg` 轉碼為標準 MP3 (audio/mpeg)
+ * Google Cast / Google Wifi Point 對 MP3 解碼最快 (0.2秒瞬開播放)，不會轉圈圈超時
  */
 function synthesizeSpeechFiles(voice, textToSay) {
   return new Promise((resolve, reject) => {
     const uid = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const tmpAiff = path.join(os.tmpdir(), `tts_${uid}.aiff`);
-    const tmpM4a = path.join(os.tmpdir(), `tts_${uid}.m4a`);
+    const tmpMp3 = path.join(os.tmpdir(), `tts_${uid}.mp3`);
 
     const cleanup = () => {
-      [tmpAiff, tmpM4a].forEach((f) => {
+      [tmpAiff, tmpMp3].forEach((f) => {
         if (fs.existsSync(f)) {
           try {
             fs.unlinkSync(f);
@@ -67,23 +67,35 @@ function synthesizeSpeechFiles(voice, textToSay) {
           return reject(sayErr);
         }
 
-        // 轉碼為 AAC M4A (Google Cast 原生支援格式)
+        // 使用 ffmpeg 轉碼為標準 MP3 (44.1kHz, 128kbps)
         execFile(
-          "afconvert",
-          ["-f", "m4af", "-d", "aac", tmpAiff, tmpM4a],
-          (convErr) => {
-            if (convErr) {
-              // 若轉碼失敗仍保留 AIFF 供本機播放
+          "ffmpeg",
+          [
+            "-y",
+            "-i",
+            tmpAiff,
+            "-ar",
+            "44100",
+            "-ac",
+            "1",
+            "-b:a",
+            "128k",
+            tmpMp3,
+          ],
+          (ffErr) => {
+            if (ffErr) {
               return resolve({
                 localPath: tmpAiff,
                 castPath: null,
+                contentType: "audio/mp4",
                 langLabel,
                 cleanup,
               });
             }
             resolve({
               localPath: tmpAiff,
-              castPath: tmpM4a,
+              castPath: tmpMp3,
+              contentType: "audio/mpeg",
               langLabel,
               cleanup,
             });
@@ -105,9 +117,6 @@ function playLocalAudio(filePath) {
   });
 }
 
-/**
- * 核心廣播功能：Mac Studio 本機喇叭 + Wi-Fi Google Cast (Baby Room) 雙通道並行播報
- */
 async function broadcastText(bot, msg, textToSay) {
   const chatId = msg.chat.id;
   const hasChinese = /[\u4e00-\u9fff]/.test(textToSay);
@@ -129,16 +138,15 @@ async function broadcastText(bot, msg, textToSay) {
     return bot.safeSendMessage(chatId, `❌ 廣播失敗: ${err.message}`);
   }
 
-  const { localPath, castPath, langLabel, cleanup } = synthResult;
+  const { localPath, castPath, contentType, langLabel, cleanup } = synthResult;
 
   try {
-    // 並行執行：Mac Studio 本機喇叭播放 + Wi-Fi Google Cast 推播至 Baby Room
     const tasks = [playLocalAudio(localPath)];
 
     if (googleCast && castPath && process.env.GOOGLE_CAST_DEVICES) {
       tasks.push(
         googleCast
-          .broadcastAudioToGoogleCast(castPath, "audio/mp4")
+          .broadcastAudioToGoogleCast(castPath, contentType)
           .catch((err) => {
             logger.warn(
               "TtsSkill",
@@ -162,13 +170,11 @@ async function broadcastText(bot, msg, textToSay) {
       `廣播 (${langLabel}${castInfo}) 成功完成: "${textToSay}"`,
     );
 
-    // 1. 回覆發起指令的原用戶
     await bot.safeSendMessage(
       chatId,
       `🔊 已廣播 (${langLabel}${castInfo}): "${textToSay}"`,
     );
 
-    // 2. 向其他 ALLOWED_TELEGRAM_IDS 彙報誰在哪個平台講了什麼 (排除發送者本人)
     if (typeof bot.broadcastToAllowedTelegramUsers === "function") {
       const auditReport =
         `📢 *語音廣播系統通知 (/say)*\n` +
@@ -188,14 +194,12 @@ async function broadcastText(bot, msg, textToSay) {
         });
     }
 
-    // 3. 非同步獨立連動現場錄音與 AI 分析
     recordSkill
       .startRecordTask(bot, msg, null, textToSay, senderMeta)
       .catch((err) => {
         logger.error("TtsSkill", "廣播後連動錄音發生非同步異常", err);
       });
   } finally {
-    // 延遲 3 秒清理暫存音訊檔，確保 Google Cast 設備已完成串流讀取
     setTimeout(cleanup, 3000);
   }
 }
