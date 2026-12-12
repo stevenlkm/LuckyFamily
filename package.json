@@ -1,6 +1,6 @@
 {
   "name": "LuckyFamily Agent",
-  "version": "1.15.13",
+  "version": "1.15.14",
   "description": "LuckyFamily Agent via Telegram",
   "main": "index.js",
   "scripts": {

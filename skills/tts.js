@@ -112,8 +112,10 @@ function playLocalAudio(filePath) {
   });
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
- * 核心廣播功能：先等 Google Cast 連線並進入 PLAYING 就緒狀態，再同一毫秒啟動本機 afplay，實現雙端同步無疊聲
+ * 核心廣播功能：先等 Google Cast 連線並進入 PLAYING 就緒狀態，再微調延遲觸發本機 afplay，實現雙端同步無疊聲
  */
 async function broadcastText(bot, msg, textToSay) {
   const chatId = msg.chat.id;
@@ -145,7 +147,6 @@ async function broadcastText(bot, msg, textToSay) {
     let castResult = { broadcasted: 0 };
 
     if (hasCastTargets) {
-      // 建立同步起播屏障：等 Cast 進入 PLAYING 狀態後才同一瞬間觸發本機 afplay
       let resolveReadySignal;
       const readyBarrier = new Promise((resolve) => {
         resolveReadySignal = resolve;
@@ -167,7 +168,12 @@ async function broadcastText(bot, msg, textToSay) {
       // 等待 Cast 進入 PLAYING 信號
       await readyBarrier;
 
-      // Cast 與本機同一瞬間同步播放，並等待兩邊皆完全播放完畢才結束
+      // 補償 Google Cast 硬件 DAC 輸出緩衝延遲 (預設 250ms)，讓本機與遠端喇叭完全對齊開聲
+      const syncDelayMs = parseInt(process.env.CAST_SYNC_DELAY_MS || "250", 10);
+      if (syncDelayMs > 0) {
+        await sleep(syncDelayMs);
+      }
+
       const [, castSettled] = await Promise.allSettled([
         playLocalAudio(localPath),
         castPromise,
