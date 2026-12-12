@@ -142,7 +142,7 @@ function resolveSingleDnsSdInstance(instanceName) {
         proc.kill("SIGKILL");
       } catch (e) {}
 
-      // 完整提取 TXT record 中的 fn= (支援 \032 轉義空格，例如 fn=Baby\032Room -> "Baby Room")
+      // 完整提取 TXT record 中的 fn=，並同時還原 \032 與反斜線空格 (\ ) 為標準空格
       const fnMatch = output.match(/fn=(.+?)(?=\s+[a-z]{1,4}=|$)/i);
       const hostMatch = output.match(/can be reached at\s+([^\s:]+):(\d+)/);
 
@@ -150,8 +150,8 @@ function resolveSingleDnsSdInstance(instanceName) {
         const hostname = hostMatch[1].replace(/\.$/, "");
         const port = parseInt(hostMatch[2], 10) || 8009;
         const friendlyName = fnMatch
-          ? fnMatch[1].replace(/\\032/g, " ").trim()
-          : instanceName;
+          ? fnMatch[1].replace(/\\032/g, " ").replace(/\\\s/g, " ").trim()
+          : instanceName.replace(/\\032/g, " ").replace(/\\\s/g, " ").trim();
 
         const ipProc = execFile("dns-sd", ["-G", "v4", hostname]);
         let ipOut = "";
@@ -279,7 +279,6 @@ async function broadcastAudioToGoogleCast(
     for (const target of targetNames) {
       const tLow = target.toLowerCase();
       for (const [key, dev] of deviceCache.entries()) {
-        // 雙向包含匹配，兼容完整名稱 "baby room" 與簡稱 "baby"
         if (key === tLow || key.includes(tLow) || tLow.includes(key)) {
           if (!list.some((d) => d.ip === dev.ip)) list.push(dev);
         }
