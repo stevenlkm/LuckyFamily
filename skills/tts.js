@@ -18,6 +18,17 @@ try {
 let lastSpokenText = null;
 let lastSpokenMask = null;
 
+// 記錄 LINE 用戶正在等待輸入廣播內容的分步狀態: Map<chatId, { mask, timer }>
+const pendingLineSaySessions = new Map();
+
+function isLinePlatform(msg) {
+  if (!msg) return false;
+  if (msg.platform && String(msg.platform).toLowerCase() === "line")
+    return true;
+  const cid = String(msg.chat?.id || "");
+  return cid.startsWith("U") || cid.startsWith("C") || cid.startsWith("R");
+}
+
 /**
  * 根據 Bitmask 數值計算要發聲的裝置清單
  * bit 1 = Mac Studio 本機
@@ -53,13 +64,32 @@ function resolveTargetsByBitmask(mask) {
 }
 
 /**
- * 生成 Bitmask 設備對照速查說明
+ * 生成設備編號速查表 (區分 Telegram Markdown 與 LINE 乾淨視覺排版)
  */
-function buildBitmaskHelpText() {
+function buildBitmaskHelpText(isLine = false) {
   const configuredCast =
     googleCast && typeof googleCast.parseConfiguredCastDevices === "function"
       ? googleCast.parseConfiguredCastDevices()
       : [];
+
+  if (isLine) {
+    const lines = [
+      "📢 【語音廣播設備清單】",
+      "1 ▸ Mac Studio 本機 (預設 /say)",
+      ...configuredCast.map((d) => `${d.bit} ▸ ${d.name} (/say${d.bit})`),
+      "",
+      "──────────────",
+      "💡 數字疊加組合用法：",
+      "• /say 內容 → 僅本機 (1)",
+      "• /say2 內容 → 僅 Baby Room (2)",
+      "• /say3 內容 → 本機 + Baby (1+2)",
+      "• /say5 內容 → 本機 + Master (1+4)",
+      "• /say6 內容 → Baby + Master (2+4)",
+      "",
+      "⌨️ 請直接輸入你想廣播嘅字句：",
+    ];
+    return lines.join("\n");
+  }
 
   const lines = [
     "🎛️ *語音廣播 Bitmask 設備編號表*",
@@ -78,9 +108,50 @@ function buildBitmaskHelpText() {
   return lines.join("\n");
 }
 
+/**
+ * 建構 LINE 專屬 Quick Reply 快捷設備按鈕 (方便點選切換不同房間目標)
+ */
+function buildLineQuickReplyItems() {
+  const configuredCast =
+    googleCast && typeof googleCast.parseConfiguredCastDevices === "function"
+      ? googleCast.parseConfiguredCastDevices()
+      : [];
+
+  const items = [
+    {
+      type: "action",
+      action: { type: "message", label: "1:本機喇叭", text: "/say1" },
+    },
+  ];
+
+  for (const d of configuredCast.slice(0, 4)) {
+    items.push({
+      type: "action",
+      action: {
+        type: "message",
+        label: `${d.bit}:${d.name}`,
+        text: `/say${d.bit}`,
+      },
+    });
+  }
+
+  if (configuredCast.length > 0) {
+    const firstBit = configuredCast[0].bit;
+    items.push({
+      type: "action",
+      action: {
+        type: "message",
+        label: `${1 + firstBit}:本機+${configuredCast[0].name}`,
+        text: `/say${1 + firstBit}`,
+      },
+    });
+  }
+
+  return { items };
+}
+
 function extractSenderMeta(msg) {
-  const platform =
-    msg.platform || (String(msg.chat.id).startsWith("U") ? "Line" : "Telegram");
+  const platform = msg.platform || (isLinePlatform(msg) ? "Line" : "Telegram");
   const userId = msg.from ? msg.from.id : msg.chat.id;
   const firstName =
     msg.from && msg.from.first_name ? msg.from.first_name : "Unknown";
@@ -179,24 +250,40 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function broadcastText(bot, msg, textToSay, customMask = null) {
   const chatId = msg.chat.id;
+  const lineMode = isLinePlatform(msg);
   const defaultMask = parseInt(process.env.DEFAULT_SAY_MASK || "1", 10);
   const targetMask =
     customMask !== null && !isNaN(customMask) ? customMask : defaultMask;
 
   if (targetMask <= 0) {
-    return bot.safeSendMessage(chatId, buildBitmaskHelpText(), {
-      parse_mode: "Markdown",
-    });
+    return bot.safeSendMessage(
+      chatId,
+      buildBitmaskHelpText(lineMode),
+      lineMode
+        ? {
+            inputOption: "openKeyboard",
+            quickReply: buildLineQuickReplyItems(),
+          }
+        : { parse_mode: "Markdown" },
+    );
   }
 
   const { playLocal, castDevices, activeLabels } =
     resolveTargetsByBitmask(targetMask);
 
   if (!playLocal && castDevices.length === 0) {
+    const warnMsg = lineMode
+      ? `⚠️ 編號 ${targetMask} 沒有對應任何已設定的發聲裝置。\n\n${buildBitmaskHelpText(true)}`
+      : `⚠️ 編號 \`${targetMask}\` 沒有對應任何已設定的發聲裝置。\n\n${buildBitmaskHelpText(false)}`;
     return bot.safeSendMessage(
       chatId,
-      `⚠️ 編號 \`${targetMask}\` 沒有對應任何已設定的發聲裝置。\n\n${buildBitmaskHelpText()}`,
-      { parse_mode: "Markdown" },
+      warnMsg,
+      lineMode
+        ? {
+            inputOption: "openKeyboard",
+            quickReply: buildLineQuickReplyItems(),
+          }
+        : { parse_mode: "Markdown" },
     );
   }
 
@@ -323,10 +410,70 @@ async function broadcastText(bot, msg, textToSay, customMask = null) {
   }
 }
 
+/**
+ * 處理 LINE 平台分步輸入廣播內容 (自動收起 Rich Menu 並開啟正常系統鍵盤)
+ */
+function promptLineInteractiveSay(bot, msg, maskParam) {
+  const chatId = msg.chat.id;
+  const effectiveMask =
+    maskParam !== null
+      ? maskParam
+      : parseInt(process.env.DEFAULT_SAY_MASK || "1", 10);
+  const { activeLabels } = resolveTargetsByBitmask(effectiveMask);
+  const targetDesc = activeLabels.join(" + ") || `編號 ${effectiveMask}`;
+
+  // 清除該用戶舊的等待狀態
+  const prev = pendingLineSaySessions.get(chatId);
+  if (prev && prev.timer) clearTimeout(prev.timer);
+
+  // 組合 LINE 專屬提示訊息：先列出最基本設備清單，再附上詳細用法說明
+  const promptText =
+    `📢 【語音廣播】目標：${targetDesc}\n` +
+    `──────────────\n` +
+    `${buildBitmaskHelpText(true)}`;
+
+  // 透過 inputOption: 'openKeyboard' 通知 LINE App 自動收起選單並彈出正常文字輸入鍵盤
+  bot.safeSendMessage(chatId, promptText, {
+    inputOption: "openKeyboard",
+    quickReply: buildLineQuickReplyItems(),
+  });
+
+  // 註冊 60 秒內接收用戶下一條文字訊息作為廣播內容
+  const expireTimer = setTimeout(() => {
+    pendingLineSaySessions.delete(chatId);
+  }, 60000);
+
+  pendingLineSaySessions.set(chatId, {
+    mask: effectiveMask,
+    timer: expireTimer,
+  });
+}
+
 module.exports = {
   name: "TTS Broadcast",
   description: "Mac 本地與 Google Cast Bitmask 分區語音廣播",
   broadcastText,
+  /**
+   * 供主訊息路由在非指令文字訊息時檢查是否處於 LINE /say 等待輸入狀態
+   */
+  consumePendingLineSay: (bot, msg) => {
+    if (!isLinePlatform(msg) || !msg.text) return false;
+    const chatId = msg.chat.id;
+    const session = pendingLineSaySessions.get(chatId);
+    if (!session) return false;
+
+    const trimmed = msg.text.trim();
+    if (!trimmed || trimmed.startsWith("/")) {
+      clearTimeout(session.timer);
+      pendingLineSaySessions.delete(chatId);
+      return false;
+    }
+
+    clearTimeout(session.timer);
+    pendingLineSaySessions.delete(chatId);
+    broadcastText(bot, msg, trimmed, session.mask);
+    return true;
+  },
   commands: [
     {
       cmd: "say",
@@ -334,30 +481,50 @@ module.exports = {
       regex: /^\/(say|broadcast)(\d+)?(?:\s+(.+))?$/i,
       handler: (bot, msg, match) => {
         const chatId = msg.chat.id;
+        const lineMode = isLinePlatform(msg);
         const maskParam =
           match[2] !== undefined ? parseInt(match[2], 10) : null;
         const textToSay = match[3] ? match[3].trim() : null;
 
-        // 輸入 /say0 顯示 Bitmask 編號速查表
+        // 輸入 /say0 顯示 Bitmask 編號速查表 (LINE 模式自動開啟鍵盤)
         if (maskParam === 0) {
-          return bot.safeSendMessage(chatId, buildBitmaskHelpText(), {
-            parse_mode: "Markdown",
-          });
+          return bot.safeSendMessage(
+            chatId,
+            buildBitmaskHelpText(lineMode),
+            lineMode
+              ? {
+                  inputOption: "openKeyboard",
+                  quickReply: buildLineQuickReplyItems(),
+                }
+              : { parse_mode: "Markdown" },
+          );
         }
 
         if (textToSay) {
+          // 清除可能殘留的等待狀態
+          const prev = pendingLineSaySessions.get(chatId);
+          if (prev) {
+            clearTimeout(prev.timer);
+            pendingLineSaySessions.delete(chatId);
+          }
           broadcastText(bot, msg, textToSay, maskParam);
+        } else if (lineMode) {
+          // LINE 平台分步輸入：列出精簡設備表 + 詳細說明，並自動跳轉回正常系統 Keyboard
+          promptLineInteractiveSay(bot, msg, maskParam);
         } else {
-          const targetDesc =
+          // Telegram 平台維持原有 force_reply 與設備表提示
+          const effectiveMask =
             maskParam !== null
-              ? resolveTargetsByBitmask(maskParam).activeLabels.join(" + ") ||
-                `編號 ${maskParam}`
-              : "1:Mac Studio 本機";
+              ? maskParam
+              : parseInt(process.env.DEFAULT_SAY_MASK || "1", 10);
+          const targetDesc =
+            resolveTargetsByBitmask(effectiveMask).activeLabels.join(" + ") ||
+            `編號 ${effectiveMask}`;
 
           bot
             .safeSendMessage(
               chatId,
-              `🗣️ 請輸入你想廣播嘅字句（目標：\`${targetDesc}\`，輸入 \`/say0\` 可查所有編號）：`,
+              `🗣️ 請輸入你想廣播嘅字句（目標：\`${targetDesc}\`）：\n\n${buildBitmaskHelpText(false)}`,
               {
                 parse_mode: "Markdown",
                 reply_markup: {
