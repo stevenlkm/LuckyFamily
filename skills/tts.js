@@ -25,13 +25,54 @@ function extractSenderMeta(msg) {
 }
 
 /**
- * 執行單一音訊裝置的 say 播報 (失敗時自動降級為系統預設輸出)
+ * 自動查詢 `say -a '?'` 將中文/英文裝置名稱解析為純數字 AudioDeviceID，
+ * 徹底避開 macOS 原生 `say -a` 傳入中文字串時觸發 NSTaggedPointerString 越界 Crash 的系統 Bug。
+ */
+function resolveAudioDevices(deviceList) {
+  return new Promise((resolve) => {
+    const needsLookup = deviceList.some((d) => d && !/^\d+$/.test(d));
+    if (!needsLookup) {
+      return resolve(deviceList);
+    }
+
+    execFile("say", ["-a", "?"], { timeout: 5000 }, (err, stdout, stderr) => {
+      const output = `${stdout || ""}\n${stderr || ""}`;
+      if (err && !output.trim()) {
+        return resolve(deviceList);
+      }
+
+      // 解析每行格式，例如: "  72 Mac Studio喇叭" -> { id: "72", name: "Mac Studio喇叭" }
+      const parsedDevices = [];
+      output.split("\n").forEach((line) => {
+        const match = line.trim().match(/^(\d+)\s+(.+)$/);
+        if (match) {
+          parsedDevices.push({ id: match[1], name: match[2].trim() });
+        }
+      });
+
+      const resolved = deviceList.map((target) => {
+        if (!target || /^\d+$/.test(target)) return target;
+        const found = parsedDevices.find(
+          (d) =>
+            d.name === target ||
+            d.name.toLowerCase().includes(target.toLowerCase()),
+        );
+        return found ? found.id : target;
+      });
+
+      resolve(resolved);
+    });
+  });
+}
+
+/**
+ * 執行單一音訊裝置的 say 播報
  */
 function playSayOnDevice(device, voice, textToSay) {
   return new Promise((resolve, reject) => {
     const args = [];
     if (device) {
-      args.push("-a", device);
+      args.push("-a", String(device));
     }
     args.push("-v", voice, textToSay);
 
@@ -41,7 +82,6 @@ function playSayOnDevice(device, voice, textToSay) {
           "TtsSkill",
           `裝置 [${device || "預設"}] 使用語音 ${voice} 失敗: ${error.message}`,
         );
-        // 若指定裝置失敗，僅在無指定裝置時降級預設輸出；多裝置模式下避免重複從同一喇叭出聲
         if (!device) {
           return execFile("say", [textToSay], (fallbackErr) => {
             if (fallbackErr) return reject(fallbackErr);
@@ -56,7 +96,7 @@ function playSayOnDevice(device, voice, textToSay) {
 }
 
 /**
- * 核心廣播功能 (支援 TTS_AUDIO_DEVICES 多裝置同時並行播報，解決多重輸出裝置藍牙無聲問題)
+ * 核心廣播功能 (支援 TTS_AUDIO_DEVICES 多裝置同時並行播報，自動轉為數字 ID 防止中文裝置名 Crash)
  */
 async function broadcastText(bot, msg, textToSay) {
   const chatId = msg.chat.id;
@@ -69,16 +109,18 @@ async function broadcastText(bot, msg, textToSay) {
     process.env.TTS_AUDIO_DEVICE ||
     ""
   ).trim();
-  const deviceList = rawDevices
+  const rawList = rawDevices
     ? rawDevices
         .split(",")
         .map((d) => d.trim())
         .filter((d) => d.length > 0)
     : [""];
 
+  const deviceList = await resolveAudioDevices(rawList);
+
   lastSpokenText = textToSay;
   const deviceLabel = rawDevices
-    ? ` [目標裝置: ${deviceList.join(" + ")}]`
+    ? ` [目標裝置: ${rawList.join(" + ")} -> ID: ${deviceList.join(",")}]`
     : "";
   logger.task(
     chatId,
@@ -94,7 +136,6 @@ async function broadcastText(bot, msg, textToSay) {
   const anySuccess = results.some((r) => r.status === "fulfilled");
 
   if (!anySuccess) {
-    // 若所有指定藍牙/外置裝置均離線失敗，最後保底使用系統預設喇叭播報一次
     try {
       await playSayOnDevice("", voice, textToSay);
     } catch (finalErr) {
