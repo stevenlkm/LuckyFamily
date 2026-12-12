@@ -1,7 +1,6 @@
 const http = require("http");
 const os = require("os");
 const fs = require("fs");
-const path = require("path");
 const { Client, DefaultMediaReceiver } = require("castv2-client");
 const { Bonjour } = require("bonjour-service");
 const logger = require("./logger");
@@ -11,22 +10,24 @@ let mediaServer = null;
 let mediaServerPort = null;
 
 /**
- * 取得 Mac Studio 在區網 (LAN) 的 IPv4 位址 (供 Google Wifi Point 抓取音訊)
+ * 取得 Mac Studio 所有活躍的區網 (LAN / Wi-Fi) IPv4 網卡位址
+ * 支援同時連接 10GB LAN (主路由) 與 Wi-Fi (Google Wifi IOT 網絡) 的雙網卡環境
  */
-function getLocalLanIp() {
+function getAllLocalLanIps() {
   const interfaces = os.networkInterfaces();
+  const ips = [];
   for (const name of Object.keys(interfaces)) {
     for (const iface of interfaces[name]) {
       if (iface.family === "IPv4" && !iface.internal) {
-        return iface.address;
+        ips.push({ name, address: iface.address });
       }
     }
   }
-  return "127.0.0.1";
+  return ips.length > 0 ? ips : [{ name: "lo0", address: "127.0.0.1" }];
 }
 
 /**
- * 啟動區網臨時 HTTP 音訊串流伺服器 (僅供區網內 Google Cast 設備存取)
+ * 啟動區網臨時 HTTP 音訊串流伺服器 (監聽 0.0.0.0 同時服務 LAN 與 Wi-Fi 網段)
  */
 function ensureCastMediaServer() {
   if (mediaServer && mediaServerPort) return mediaServerPort;
@@ -51,7 +52,10 @@ function ensureCastMediaServer() {
   });
 
   mediaServer.listen(port, "0.0.0.0", () => {
-    logger.info("GoogleCast", `📡 區網 Cast 音訊串流服務已就緒 (Port ${port})`);
+    logger.info(
+      "GoogleCast",
+      `📡 區網 Cast 音訊串流服務已就緒 (Port ${port}, 監聽全網卡)`,
+    );
   });
 
   mediaServerPort = port;
@@ -59,45 +63,61 @@ function ensureCastMediaServer() {
 }
 
 /**
- * 在區網掃描指定名稱的 Google Cast 裝置 (超時 4 秒)
+ * 同時在所有網卡介面 (10GB LAN + Google Wifi) 掃描指定名稱的 Google Cast 裝置
+ * 並綁定對應子網的本機 IP，確保跨網卡裝置能直接抓取音訊串流
  */
 function discoverCastDevices(targetNames) {
   return new Promise((resolve) => {
-    const bonjour = new Bonjour();
+    const lanIfaces = getAllLocalLanIps();
     const foundDevices = [];
     const normalizedTargets = targetNames
       .map((n) => n.trim().toLowerCase())
       .filter(Boolean);
+    const instances = [];
 
-    const browser = bonjour.find({ type: "googlecast" }, (service) => {
-      const friendlyName =
-        service.txt && service.txt.fn ? service.txt.fn : service.name;
-      const hostIp =
-        (service.addresses || []).find((ip) =>
-          /^\d+\.\d+\.\d+\.\d+$/.test(ip),
-        ) || service.referer?.address;
+    lanIfaces.forEach((iface) => {
+      try {
+        const bonjour = new Bonjour({ interface: iface.address });
+        const browser = bonjour.find({ type: "googlecast" }, (service) => {
+          const friendlyName =
+            service.txt && service.txt.fn ? service.txt.fn : service.name;
+          const hostIp =
+            (service.addresses || []).find((ip) =>
+              /^\d+\.\d+\.\d+\.\d+$/.test(ip),
+            ) || service.referer?.address;
 
-      if (friendlyName && hostIp) {
-        const isMatch = normalizedTargets.some(
-          (t) =>
-            friendlyName.toLowerCase() === t ||
-            friendlyName.toLowerCase().includes(t),
+          if (friendlyName && hostIp) {
+            const isMatch = normalizedTargets.some(
+              (t) =>
+                friendlyName.toLowerCase() === t ||
+                friendlyName.toLowerCase().includes(t),
+            );
+            if (isMatch && !foundDevices.some((d) => d.ip === hostIp)) {
+              foundDevices.push({
+                name: friendlyName,
+                ip: hostIp,
+                port: service.port || 8009,
+                localIp: iface.address, // 記錄發現該設備的本機網卡 IP (例如 Wi-Fi 網段 IP)
+              });
+            }
+          }
+        });
+        instances.push({ bonjour, browser });
+      } catch (e) {
+        logger.warn(
+          "GoogleCast",
+          `網卡 ${iface.name} (${iface.address}) mDNS 掃描初始化略過: ${e.message}`,
         );
-        if (isMatch && !foundDevices.some((d) => d.ip === hostIp)) {
-          foundDevices.push({
-            name: friendlyName,
-            ip: hostIp,
-            port: service.port || 8009,
-          });
-        }
       }
     });
 
     setTimeout(() => {
-      try {
-        browser.stop();
-        bonjour.destroy();
-      } catch (e) {}
+      instances.forEach(({ bonjour, browser }) => {
+        try {
+          browser.stop();
+          bonjour.destroy();
+        } catch (e) {}
+      });
       resolve(foundDevices);
     }, 3500);
   });
@@ -151,7 +171,7 @@ function castAudioUrlToDevice(device, mediaUrl, contentType = "audio/mp4") {
 
           logger.info(
             "GoogleCast",
-            `🔊 已透過 Wi-Fi 投射語音至 [${device.name}] (${device.ip})`,
+            `🔊 已透過 Wi-Fi 投射語音至 [${device.name}] (${device.ip}) <- 串流源 ${device.localIp}`,
           );
 
           player.on("status", (status) => {
@@ -192,30 +212,31 @@ async function broadcastAudioToGoogleCast(
   if (targetNames.length === 0) return { broadcasted: 0 };
 
   const port = ensureCastMediaServer();
-  const lanIp = getLocalLanIp();
   const fileId = `cast_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.m4a`;
 
   castMediaMap.set(fileId, { filePath: audioFilePath, contentType });
-  const mediaUrl = `http://${lanIp}:${port}/${fileId}`;
 
   try {
     const devices = await discoverCastDevices(targetNames);
     if (devices.length === 0) {
       logger.warn(
         "GoogleCast",
-        `區網內找不到符合 [${targetNames.join(", ")}] 的 Google Cast 設備`,
+        `所有網卡區網內均找不到符合 [${targetNames.join(", ")}] 的 Google Cast 設備`,
       );
       return { broadcasted: 0 };
     }
 
     const results = await Promise.allSettled(
-      devices.map((dev) => castAudioUrlToDevice(dev, mediaUrl, contentType)),
+      devices.map((dev) => {
+        // 為每個設備自動配對同網段的本機 IP 作為串流 URL
+        const mediaUrl = `http://${dev.localIp}:${port}/${fileId}`;
+        return castAudioUrlToDevice(dev, mediaUrl, contentType);
+      }),
     );
 
     const successCount = results.filter((r) => r.status === "fulfilled").length;
     return { broadcasted: successCount, devices: devices.map((d) => d.name) };
   } finally {
-    // 保留 5 秒緩衝後清理串流映射
     setTimeout(() => {
       castMediaMap.delete(fileId);
     }, 5000);
