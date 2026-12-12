@@ -25,7 +25,7 @@ try {
 let lastSpokenText = null;
 let lastSpokenMask = null;
 
-// 記錄 LINE 用戶正在等待輸入廣播內容的分步狀態: Map<chatId, { mask, page, timer }>
+// 記錄 LINE 用戶正在等待輸入廣播內容的分步狀態: Map<chatId, { mask, timer }>
 const pendingLineSaySessions = new Map();
 
 function isLinePlatform(msg) {
@@ -66,53 +66,7 @@ function resolveTargetsByBitmask(mask) {
 }
 
 /**
- * 建構 /say 動態六宮格選項清單：
- * - 格 1 永遠為 KEYBOARD (postback openKeyboard)
- * - 格 2..N 為所有已設定的 Google Cast 設備；若當前已選中該設備 (effectiveMask === item.bit)，該格自動反轉為 /say (切換回本機)
- * - 交由 lineRichMenu.setDynamicPagedRichMenu 依據分頁黃金法則自動排版 (第1頁4格+下頁+Cancel / 中間頁3格+上頁+下頁+Cancel / 最後頁最多4格+上頁+Cancel)
- */
-function buildSayDynamicMenuItems(effectiveMask) {
-  const configuredCast =
-    googleCast && typeof googleCast.parseConfiguredCastDevices === "function"
-      ? googleCast.parseConfiguredCastDevices()
-      : [];
-
-  const items = [
-    {
-      title: "KEYBOARD",
-      sub: "TYPE MESSAGE",
-      icon: "kbd",
-      activeHighlight: true,
-      action: {
-        type: "postback",
-        label: "打開鍵盤輸入訊息",
-        data: "action=open_say_keyboard",
-        inputOption: "openKeyboard",
-      },
-    },
-  ];
-
-  for (const dev of configuredCast) {
-    const isCurrentSelected = effectiveMask === dev.bit;
-    const shortName = dev.name.toUpperCase().slice(0, 12);
-    items.push({
-      title: isCurrentSelected ? "/SAY" : `/SAY${dev.bit}`,
-      sub: isCurrentSelected ? "LOCAL MAC" : shortName,
-      icon: "say",
-      command: isCurrentSelected ? "/say" : `/say${dev.bit}`,
-      action: {
-        type: "message",
-        label: isCurrentSelected ? "/say" : `/say${dev.bit}`,
-        text: isCurrentSelected ? "/say" : `/say${dev.bit}`,
-      },
-    });
-  }
-
-  return items;
-}
-
-/**
- * 生成設備編號速查表與詳細說明 (區分 Telegram Markdown 與 LINE 乾淨視覺排版)
+ * 生成設備編號速查表 (區分 Telegram Markdown 與 LINE 乾淨視覺排版)
  */
 function buildBitmaskHelpText(isLine = false) {
   const configuredCast =
@@ -134,7 +88,7 @@ function buildBitmaskHelpText(isLine = false) {
       "• /say5 內容 → 本機 + Master Room (1+4)",
       "• /say6 內容 → Baby + Master Room (2+4)",
       "",
-      "⌨️ 點選下方「KEYBOARD」開啟鍵盤，或直接輸入廣播字句：",
+      "⌨️ 請點選下方「打開鍵盤」或直接輸入你想廣播嘅字句：",
     ];
     return lines.join("\n");
   }
@@ -407,17 +361,11 @@ async function broadcastText(bot, msg, textToSay, customMask = null) {
 }
 
 /**
- * 處理 LINE 平台分步輸入與動態分頁六宮格控制台：
- * - 自動將對應選中的裝置按鈕反轉為 /say (本機)
- * - 嚴格遵循分頁黃金法則 (4 -> 3 -> 4 + CANCEL)
+ * 處理 LINE 平台分步輸入廣播內容：
+ * 1. 即時把該用戶的底部 Rich Menu 切換為 6 格廣播控制台 (若由 /say2 進入則第2格反轉為 /say)
+ * 2. 回覆精簡設備列表與詳細說明，並附帶 inputOption: 'openKeyboard' 打開鍵盤
  */
-async function promptLineInteractiveSay(
-  bot,
-  msg,
-  maskParam,
-  page = 0,
-  isPageFlipOnly = false,
-) {
+async function promptLineInteractiveSay(bot, msg, maskParam) {
   const chatId = msg.chat.id;
   const effectiveMask =
     maskParam !== null
@@ -426,50 +374,30 @@ async function promptLineInteractiveSay(
   const { activeLabels } = resolveTargetsByBitmask(effectiveMask);
   const targetDesc = activeLabels.join(" + ") || `編號 ${effectiveMask}`;
 
+  // 清除該用戶舊的等待狀態
   const prev = pendingLineSaySessions.get(chatId);
   if (prev && prev.timer) clearTimeout(prev.timer);
 
-  const menuItems = buildSayDynamicMenuItems(effectiveMask);
-  let pageInfo = { currentPage: 0, totalPages: 1 };
-
+  // 非同步即時切換該用戶底部 6 格 Rich Menu
   if (
     lineRichMenu &&
-    typeof lineRichMenu.setDynamicPagedRichMenu === "function"
+    typeof lineRichMenu.switchLineRichMenuForSay === "function"
   ) {
-    const res = await lineRichMenu.setDynamicPagedRichMenu(
-      chatId,
-      menuItems,
-      page,
-      "/say_p",
-      `📢 廣播: ${targetDesc}`,
-    );
-    if (res && res.ok) {
-      pageInfo = res;
-    }
+    lineRichMenu
+      .switchLineRichMenuForSay(chatId, effectiveMask)
+      .catch(() => {});
   }
 
-  const pageTag =
-    pageInfo.totalPages > 1
-      ? ` (第 ${pageInfo.currentPage + 1}/${pageInfo.totalPages} 頁)`
-      : "";
+  const promptText =
+    `📢 【語音廣播模式】目前目標：${targetDesc}\n` +
+    `──────────────\n` +
+    `${buildBitmaskHelpText(true)}`;
 
-  if (isPageFlipOnly) {
-    await bot.safeSendMessage(
-      chatId,
-      `📄 已切換廣播選單${pageTag}｜目前目標：${targetDesc}\n⌨️ 請直接輸入廣播字句或點選下方按鈕：`,
-      { inputOption: "openKeyboard" },
-    );
-  } else {
-    const promptText =
-      `📢 【語音廣播模式】目前目標：${targetDesc}${pageTag}\n` +
-      `──────────────\n` +
-      `${buildBitmaskHelpText(true)}`;
+  await bot.safeSendMessage(chatId, promptText, {
+    inputOption: "openKeyboard",
+  });
 
-    await bot.safeSendMessage(chatId, promptText, {
-      inputOption: "openKeyboard",
-    });
-  }
-
+  // 註冊 90 秒內接收用戶下一條文字訊息作為廣播內容 (逾時自動還原預設選單)
   const expireTimer = setTimeout(() => {
     pendingLineSaySessions.delete(chatId);
     if (
@@ -482,26 +410,17 @@ async function promptLineInteractiveSay(
 
   pendingLineSaySessions.set(chatId, {
     mask: effectiveMask,
-    page: pageInfo.currentPage,
     timer: expireTimer,
   });
-}
-
-function clearPendingLineSay(chatId) {
-  const session = pendingLineSaySessions.get(chatId);
-  if (session) {
-    if (session.timer) clearTimeout(session.timer);
-    pendingLineSaySessions.delete(chatId);
-    return true;
-  }
-  return false;
 }
 
 module.exports = {
   name: "TTS Broadcast",
   description: "Mac 本地與 Google Cast Bitmask 分區語音廣播",
   broadcastText,
-  clearPendingLineSay,
+  /**
+   * 供主訊息路由在收到非指令文字訊息時檢查是否處於 LINE /say 等待輸入狀態
+   */
   consumePendingLineSay: (bot, msg) => {
     if (!isLinePlatform(msg) || !msg.text) return false;
     const chatId = msg.chat.id;
@@ -511,14 +430,23 @@ module.exports = {
     const trimmed = msg.text.trim();
     if (!trimmed) return false;
 
-    // 若用戶輸入 / 指令 (例如 /say2、/say4、/say_p1、/CANCEL)，交回指令系統處理
+    // 若用戶輸入 /CANCEL 或其他 / 指令，交回指令系統處理
     if (trimmed.startsWith("/")) {
+      clearTimeout(session.timer);
+      pendingLineSaySessions.delete(chatId);
+      if (
+        lineRichMenu &&
+        typeof lineRichMenu.restoreDefaultRichMenu === "function"
+      ) {
+        lineRichMenu.restoreDefaultRichMenu(chatId).catch(() => {});
+      }
       return false;
     }
 
     clearTimeout(session.timer);
     pendingLineSaySessions.delete(chatId);
 
+    // 廣播完成後自動將該用戶的 Rich Menu 還原為預設主選單
     broadcastText(bot, msg, trimmed, session.mask).finally(() => {
       if (
         lineRichMenu &&
@@ -531,20 +459,6 @@ module.exports = {
   },
   commands: [
     {
-      cmd: "say_page",
-      desc: "切換語音廣播動態選單分頁",
-      regex: /^\/say_p(\d+)$/i,
-      handler: (bot, msg, match) => {
-        const chatId = msg.chat.id;
-        const targetPage = parseInt(match[1], 10) || 0;
-        const session = pendingLineSaySessions.get(chatId);
-        const currentMask = session
-          ? session.mask
-          : parseInt(process.env.DEFAULT_SAY_MASK || "1", 10);
-        promptLineInteractiveSay(bot, msg, currentMask, targetPage, true);
-      },
-    },
-    {
       cmd: "say",
       desc: "Bitmask 語音廣播 (`/say 內容` 僅本機，`/say2` Baby Room，`/say3` 本機+Baby，`/say0` 查編號表)",
       regex: /^\/(say|broadcast)(\d+)?(?:\s+(.+))?$/i,
@@ -555,6 +469,7 @@ module.exports = {
           match[2] !== undefined ? parseInt(match[2], 10) : null;
         const textToSay = match[3] ? match[3].trim() : null;
 
+        // 輸入 /say0 或點擊 Rich Menu 第 6 格 HELP：顯示詳細說明與編號表
         if (maskParam === 0) {
           return bot.safeSendMessage(
             chatId,
@@ -566,7 +481,11 @@ module.exports = {
         }
 
         if (textToSay) {
-          clearPendingLineSay(chatId);
+          const prev = pendingLineSaySessions.get(chatId);
+          if (prev) {
+            clearTimeout(prev.timer);
+            pendingLineSaySessions.delete(chatId);
+          }
           broadcastText(bot, msg, textToSay, maskParam).finally(() => {
             if (
               lineMode &&
@@ -577,10 +496,10 @@ module.exports = {
             }
           });
         } else if (lineMode) {
-          const prevSession = pendingLineSaySessions.get(chatId);
-          const keepPage = prevSession ? prevSession.page : 0;
-          promptLineInteractiveSay(bot, msg, maskParam, keepPage, false);
+          // LINE 平台分步輸入：動態切換底部 6 格 Rich Menu + 回覆設備表與詳細說明
+          promptLineInteractiveSay(bot, msg, maskParam);
         } else {
+          // Telegram 平台維持原有 force_reply 與設備表提示
           const effectiveMask =
             maskParam !== null
               ? maskParam
@@ -628,6 +547,31 @@ module.exports = {
               });
             });
         }
+      },
+    },
+    {
+      cmd: "cancel",
+      desc: "取消當前語音廣播輸入並還原 LINE 主選單",
+      regex: /^\/cancel$/i,
+      handler: async (bot, msg) => {
+        const chatId = msg.chat.id;
+        const lineMode = isLinePlatform(msg);
+
+        const session = pendingLineSaySessions.get(chatId);
+        if (session) {
+          clearTimeout(session.timer);
+          pendingLineSaySessions.delete(chatId);
+        }
+
+        if (
+          lineMode &&
+          lineRichMenu &&
+          typeof lineRichMenu.restoreDefaultRichMenu === "function"
+        ) {
+          await lineRichMenu.restoreDefaultRichMenu(chatId);
+        }
+
+        return bot.safeSendMessage(chatId, "🛑 已取消語音廣播並還原主選單。");
       },
     },
     {

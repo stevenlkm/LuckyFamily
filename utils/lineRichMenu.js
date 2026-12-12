@@ -1,18 +1,16 @@
 const zlib = require("zlib");
 const fs = require("fs");
 const path = require("path");
-const crypto = require("crypto");
 const logger = require("./logger");
 
 const DEFAULT_MENU_NAME = "LuckyFamily_Default_Menu_v3";
+const SAY_MODE_1_MENU_NAME = "LuckyFamily_Say_Mode_1_v1";
+const SAY_MODE_2_MENU_NAME = "LuckyFamily_Say_Mode_2_v1";
 const MENU_WIDTH = 1200;
 const MENU_HEIGHT = 810;
 const CONFIG_FILE = path.join(__dirname, "..", "config", "line_menus.json");
 
-// 記憶體快取動態生成的六宮格 richMenuId: Map<signatureHash, richMenuId>
-const dynamicMenuIdCache = new Map();
-
-// 所有支援放入預設 Rich Menu 的指令視覺定義 (標題、副標、圖示代碼)
+// 所有支援放入 Rich Menu 的指令視覺定義 (標題、副標、圖示代碼)
 const COMMAND_META = {
   say: { title: "SAY", sub: "VOICE BROADCAST", icon: "say" },
   repeat: { title: "REPEAT", sub: "REPLAY LAST MSG", icon: "repeat" },
@@ -38,10 +36,10 @@ const GRID_BOUNDS = [
   { x: 800, y: 0, width: 400, height: 405 },
   { x: 0, y: 405, width: 400, height: 405 },
   { x: 400, y: 405, width: 400, height: 405 },
-  { x: 800, y: 405, width: 400, height: 405 },
+  { x: 800, y: 405, width: 400, height: 405 }, // 第 6 格固定為 HELP
 ];
 
-// 5x7 像素點陣字庫 (完整支援英數與常用符號)
+// 5x7 像素點陣字庫
 const FONT_5X7 = {
   A: ["01110", "10001", "10001", "11111", "10001", "10001", "10001"],
   B: ["11110", "10001", "10001", "11110", "10001", "10001", "11110"],
@@ -52,14 +50,12 @@ const FONT_5X7 = {
   G: ["01110", "10001", "10000", "10111", "10001", "10001", "01110"],
   H: ["10001", "10001", "10001", "11111", "10001", "10001", "10001"],
   I: ["01110", "00100", "00100", "00100", "00100", "00100", "01110"],
-  J: ["00111", "00010", "00010", "00010", "10010", "10010", "01100"],
   K: ["10001", "10010", "10100", "11000", "10100", "10010", "10001"],
   L: ["10000", "10000", "10000", "10000", "10000", "10000", "11111"],
   M: ["10001", "11011", "10101", "10101", "10001", "10001", "10001"],
   N: ["10001", "11001", "10101", "10011", "10001", "10001", "10001"],
   O: ["01110", "10001", "10001", "10001", "10001", "10001", "01110"],
   P: ["11110", "10001", "10001", "11110", "10000", "10000", "10000"],
-  Q: ["01110", "10001", "10001", "10001", "10101", "10010", "01101"],
   R: ["11110", "10001", "10001", "11110", "10100", "10010", "10001"],
   S: ["01111", "10000", "10000", "01110", "00001", "00001", "11110"],
   T: ["11111", "00100", "00100", "00100", "00100", "00100", "00100"],
@@ -83,11 +79,6 @@ const FONT_5X7 = {
   ":": ["00000", "00100", "00100", "00000", "00100", "00100", "00000"],
   "+": ["00000", "00100", "00100", "11111", "00100", "00100", "00000"],
   "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
-  "<": ["00010", "00100", "01000", "10000", "01000", "00100", "00010"],
-  ">": ["01000", "00100", "00010", "00001", "00010", "00100", "01000"],
-  "(": ["00010", "00100", "01000", "01000", "01000", "00100", "00010"],
-  ")": ["01000", "00100", "00010", "00010", "00010", "00100", "01000"],
-  ".": ["00000", "00000", "00000", "00000", "00000", "01100", "01100"],
   " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
 };
 
@@ -115,7 +106,7 @@ function saveUserMenuConfig(userId, fiveCommands) {
 }
 
 /**
- * 根據傳入的 5 個指令 + 固定 HELP，生成預設主選單六宮格按鈕結構
+ * 根據傳入的 5 個指令 + 固定 HELP，生成六宮格按鈕結構
  */
 function buildMenuButtonsArray(fiveCommands) {
   const cleanFive =
@@ -144,156 +135,84 @@ function buildMenuButtonsArray(fiveCommands) {
 }
 
 /**
- * 永遠的六宮格分頁計算黃金法則 (Universal Pagination Engine)：
- * - 總數 <= 4 個：直接 1 頁顯示全部選項 (格1~4)，格5留空，格6為 CANCEL
- * - 總數 > 4 個：
- *   - 第 1 頁 (page = 0)：最多出 4 個選項 (格1~4)，格5 = NEXT PAGE，格6 = CANCEL
- *   - 中間頁 (0 < page < lastPage)：最多出 3 個選項 (格1~3)，格4 = PREV PAGE，格5 = NEXT PAGE，格6 = CANCEL
- *   - 最後一頁 (page === lastPage)：最多出 4 個選項 (格1~4)，格5 = PREV PAGE，格6 = CANCEL
- *
- * @param {Array<{title: string, sub: string, icon: string, command?: string, action?: object}>} items
- * @param {number} page 當前頁碼 (0-based)
- * @param {string} pageNavPrefix 翻頁指令前綴 (例如 "/say_p" 會產生 "/say_p1"、"/say_p0")
+ * 建構 /say 廣播專用動態六宮格按鈕結構
+ * 1. 打開鍵盤輸入訊息 (postback + inputOption: 'openKeyboard')
+ * 2. /say2 (若已從 /say2 進入則反轉為 /say)
+ * 3. /say4
+ * 4. /say8
+ * 5. /CANCEL
+ * 6. HELP (/say0)
  */
-function buildPaginatedSixGrid(items, page = 0, pageNavPrefix = "/page_") {
-  const total = items.length;
-  const cancelBtn = {
-    title: "CANCEL",
-    sub: "EXIT MENU",
-    icon: "stop",
-    command: "/CANCEL",
-    action: { type: "message", label: "CANCEL", text: "/CANCEL" },
-  };
-
-  // 情況 1：總數 <= 4 個，單頁即可容納，無需分頁按鈕
-  if (total <= 4) {
-    const slots = [];
-    for (let i = 0; i < 5; i++) {
-      if (items[i]) {
-        slots.push({ ...items[i], bounds: GRID_BOUNDS[i] });
-      } else {
-        slots.push({
-          title: "",
-          sub: "",
-          icon: "none",
-          isEmpty: true,
-          bounds: GRID_BOUNDS[i],
-          action: { type: "postback", label: " ", data: "action=noop" },
-        });
-      }
-    }
-    slots.push({ ...cancelBtn, bounds: GRID_BOUNDS[5] });
-    return { buttons: slots, currentPage: 0, totalPages: 1 };
-  }
-
-  // 情況 2：總數 > 4 個，計算分頁切片
-  // 第 0 頁取 4 個；之後每頁取 3 個，直到剩餘 <= 4 個時全部放入最後一頁
-  const pages = [];
-  let cursor = 0;
-  pages.push(items.slice(0, 4));
-  cursor = 4;
-
-  while (cursor < total) {
-    const remaining = total - cursor;
-    if (remaining <= 4) {
-      // 最後一頁可容納最多 4 個選項 + PREV PAGE + CANCEL
-      pages.push(items.slice(cursor, cursor + remaining));
-      cursor += remaining;
-    } else {
-      // 中間頁只能放 3 個選項 + PREV PAGE + NEXT PAGE + CANCEL
-      pages.push(items.slice(cursor, cursor + 3));
-      cursor += 3;
-    }
-  }
-
-  const totalPages = pages.length;
-  const safePage = Math.max(0, Math.min(page, totalPages - 1));
-  const pageItems = pages[safePage];
-
-  const prevBtn = {
-    title: "< PREV",
-    sub: `PAGE ${safePage}/${totalPages}`,
-    icon: "prev",
-    command: `${pageNavPrefix}${safePage - 1}`,
-    action: {
-      type: "message",
-      label: "上一頁",
-      text: `${pageNavPrefix}${safePage - 1}`,
+function buildSayModeButtonsArray(isFromSay2 = false) {
+  return [
+    {
+      title: "KEYBOARD",
+      sub: "TYPE MESSAGE",
+      icon: "kbd",
+      bounds: GRID_BOUNDS[0],
+      action: {
+        type: "postback",
+        label: "打開鍵盤輸入訊息",
+        data: "action=open_say_keyboard",
+        inputOption: "openKeyboard",
+      },
     },
-  };
-
-  const nextBtn = {
-    title: "NEXT >",
-    sub: `PAGE ${safePage + 2}/${totalPages}`,
-    icon: "next",
-    command: `${pageNavPrefix}${safePage + 1}`,
-    action: {
-      type: "message",
-      label: "下一頁",
-      text: `${pageNavPrefix}${safePage + 1}`,
+    {
+      title: isFromSay2 ? "/SAY" : "/SAY2",
+      sub: isFromSay2 ? "LOCAL MAC" : "BABY ROOM",
+      icon: "say",
+      bounds: GRID_BOUNDS[1],
+      action: {
+        type: "message",
+        label: isFromSay2 ? "/say" : "/say2",
+        text: isFromSay2 ? "/say" : "/say2",
+      },
     },
-  };
-
-  const slots = [];
-
-  if (safePage === 0) {
-    // 第一頁：格1~4 選項，格5 下一頁，格6 CANCEL
-    for (let i = 0; i < 4; i++) {
-      slots.push(
-        pageItems[i]
-          ? { ...pageItems[i], bounds: GRID_BOUNDS[i] }
-          : {
-              title: "",
-              sub: "",
-              icon: "none",
-              isEmpty: true,
-              bounds: GRID_BOUNDS[i],
-              action: { type: "postback", label: " ", data: "action=noop" },
-            },
-      );
-    }
-    slots.push({ ...nextBtn, bounds: GRID_BOUNDS[4] });
-    slots.push({ ...cancelBtn, bounds: GRID_BOUNDS[5] });
-  } else if (safePage === totalPages - 1) {
-    // 最後一頁：格1~4 最多4個選項，格5 上一頁，格6 CANCEL
-    for (let i = 0; i < 4; i++) {
-      slots.push(
-        pageItems[i]
-          ? { ...pageItems[i], bounds: GRID_BOUNDS[i] }
-          : {
-              title: "",
-              sub: "",
-              icon: "none",
-              isEmpty: true,
-              bounds: GRID_BOUNDS[i],
-              action: { type: "postback", label: " ", data: "action=noop" },
-            },
-      );
-    }
-    slots.push({ ...prevBtn, bounds: GRID_BOUNDS[4] });
-    slots.push({ ...cancelBtn, bounds: GRID_BOUNDS[5] });
-  } else {
-    // 第二頁以後的中間頁：格1~3 選項，格4 上一頁，格5 下一頁，格6 CANCEL
-    for (let i = 0; i < 3; i++) {
-      slots.push(
-        pageItems[i]
-          ? { ...pageItems[i], bounds: GRID_BOUNDS[i] }
-          : {
-              title: "",
-              sub: "",
-              icon: "none",
-              isEmpty: true,
-              bounds: GRID_BOUNDS[i],
-              action: { type: "postback", label: " ", data: "action=noop" },
-            },
-      );
-    }
-    slots.push({ ...prevBtn, bounds: GRID_BOUNDS[3] });
-    slots.push({ ...nextBtn, bounds: GRID_BOUNDS[4] });
-    slots.push({ ...cancelBtn, bounds: GRID_BOUNDS[5] });
-  }
-
-  return { buttons: slots, currentPage: safePage, totalPages };
+    {
+      title: "/SAY4",
+      sub: "MASTER ROOM",
+      icon: "say",
+      bounds: GRID_BOUNDS[2],
+      action: {
+        type: "message",
+        label: "/say4",
+        text: "/say4",
+      },
+    },
+    {
+      title: "/SAY8",
+      sub: "LIVING ROOM",
+      icon: "say",
+      bounds: GRID_BOUNDS[3],
+      action: {
+        type: "message",
+        label: "/say8",
+        text: "/say8",
+      },
+    },
+    {
+      title: "/CANCEL",
+      sub: "EXIT SAY MODE",
+      icon: "stop",
+      bounds: GRID_BOUNDS[4],
+      action: {
+        type: "message",
+        label: "/CANCEL",
+        text: "/CANCEL",
+      },
+    },
+    {
+      title: "HELP",
+      sub: "DEVICE GUIDE",
+      icon: "help",
+      bounds: GRID_BOUNDS[5],
+      action: {
+        type: "message",
+        label: "HELP",
+        text: "/say0",
+      },
+    },
+  ];
 }
 
 /**
@@ -340,8 +259,7 @@ function generateRichMenuPngBuffer(menuButtons) {
   };
 
   const drawText = (text, centerX, startY, scale, r, g, b) => {
-    if (!text) return;
-    const chars = String(text).toUpperCase().split("");
+    const chars = text.toUpperCase().split("");
     const charW = 5 * scale;
     const gap = scale;
     const totalW = chars.length * charW + (chars.length - 1) * gap;
@@ -372,25 +290,13 @@ function generateRichMenuPngBuffer(menuButtons) {
     const gr = 235,
       gg = 195,
       gb = 85;
-    if (type === "none") {
-      return;
-    } else if (type === "kbd") {
+    if (type === "kbd") {
       strokeRect(cx - 46, cy - 26, 92, 52, 5, gr, gg, gb);
       fillRect(cx - 34, cy - 14, 12, 10, gr, gg, gb);
       fillRect(cx - 16, cy - 14, 12, 10, gr, gg, gb);
       fillRect(cx + 2, cy - 14, 12, 10, gr, gg, gb);
       fillRect(cx + 20, cy - 14, 12, 10, gr, gg, gb);
       fillRect(cx - 26, cy + 4, 52, 10, gr, gg, gb);
-    } else if (type === "prev") {
-      fillRect(cx + 12, cy - 28, 8, 56, gr, gg, gb);
-      fillRect(cx + 2, cy - 20, 10, 40, gr, gg, gb);
-      fillRect(cx - 8, cy - 12, 10, 24, gr, gg, gb);
-      fillRect(cx - 18, cy - 5, 10, 10, gr, gg, gb);
-    } else if (type === "next") {
-      fillRect(cx - 20, cy - 28, 8, 56, gr, gg, gb);
-      fillRect(cx - 12, cy - 20, 10, 40, gr, gg, gb);
-      fillRect(cx - 2, cy - 12, 10, 24, gr, gg, gb);
-      fillRect(cx + 8, cy - 5, 10, 10, gr, gg, gb);
     } else if (type === "say") {
       fillRect(cx - 36, cy - 14, 18, 28, gr, gg, gb);
       fillRect(cx - 18, cy - 22, 10, 44, gr, gg, gb);
@@ -445,51 +351,13 @@ function generateRichMenuPngBuffer(menuButtons) {
     const w = b.width - pad * 2;
     const h = b.height - pad * 2;
 
-    if (btn.isEmpty) {
-      fillRect(x, y, w, h, 22, 25, 31);
-      strokeRect(x, y, w, h, 2, 65, 72, 85);
-      return;
-    }
-
-    const isCancel = btn.icon === "stop";
-    const isHighlight = btn.icon === "kbd" || btn.activeHighlight;
-
-    fillRect(
-      x,
-      y,
-      w,
-      h,
-      isCancel ? 42 : isHighlight ? 44 : 30,
-      isCancel ? 26 : isHighlight ? 39 : 35,
-      isCancel ? 30 : 43,
-    );
-    strokeRect(
-      x,
-      y,
-      w,
-      h,
-      3,
-      isCancel ? 220 : 212,
-      isCancel ? 75 : 175,
-      isCancel ? 75 : 55,
-    );
+    fillRect(x, y, w, h, 30, 35, 43);
+    strokeRect(x, y, w, h, 3, 212, 175, 55);
 
     const cx = b.x + Math.floor(b.width / 2);
     drawIcon(btn.icon, cx, b.y + 135);
-
-    // 根據標題長度自動調整字體比例，避免長文字超出格子邊界
-    const titleStr = String(btn.title || "");
-    const titleScale = titleStr.length > 9 ? 4 : titleStr.length > 7 ? 5 : 6;
-    drawText(
-      titleStr,
-      cx,
-      b.y + 215,
-      titleScale,
-      isCancel ? 248 : 245,
-      isCancel ? 130 : 215,
-      isCancel ? 130 : 115,
-    );
-    drawText(btn.sub || "", cx, b.y + 285, 3, 170, 180, 195);
+    drawText(btn.title, cx, b.y + 215, 6, 245, 215, 115);
+    drawText(btn.sub, cx, b.y + 285, 3, 170, 180, 195);
   });
 
   const crcTable = new Uint32Array(256);
@@ -589,7 +457,7 @@ async function uploadRichMenuInstance(
       bounds: btn.bounds,
       action: btn.action || {
         type: "message",
-        label: btn.title || " ",
+        label: btn.title,
         text: btn.command,
       },
     })),
@@ -633,70 +501,27 @@ async function uploadRichMenuInstance(
 }
 
 /**
- * 通用動態分頁 Rich Menu 切換器 (支援 /say、/cctv、/device 等所有互動式技能)
- * 根據按鈕內容與頁碼自動計算 Hash 簽名並快取，翻頁秒速切換零重複繪圖
+ * 確保 /say 專用動態六宮格選單已建立並回傳其 richMenuId
  */
-async function setDynamicPagedRichMenu(
-  userId,
-  items,
-  page = 0,
-  pageNavPrefix = "/page_",
-  chatBarText = "🎛️ 互動控制台",
-) {
-  const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
-  if (!accessToken || accessToken.length < 50 || !userId) return false;
+async function ensureSayModeRichMenu(accessToken, isFromSay2 = false) {
+  const targetName = isFromSay2 ? SAY_MODE_2_MENU_NAME : SAY_MODE_1_MENU_NAME;
+  const existingList = await getRichMenuList(accessToken);
+  const found = existingList.find((m) => m.name === targetName);
+  if (found) return found.richMenuId;
 
-  try {
-    const { buttons, currentPage, totalPages } = buildPaginatedSixGrid(
-      items,
-      page,
-      pageNavPrefix,
-    );
-    const sigPayload = JSON.stringify({
-      chatBarText,
-      buttons: buttons.map((b) => ({
-        t: b.title,
-        s: b.sub,
-        i: b.icon,
-        a: b.action,
-      })),
-    });
-    const hash = crypto
-      .createHash("md5")
-      .update(sigPayload)
-      .digest("hex")
-      .slice(0, 12);
-    const menuName = `LuckyFamily_Dyn_${hash}`;
-
-    let richMenuId = dynamicMenuIdCache.get(hash);
-
-    if (!richMenuId) {
-      const existingList = await getRichMenuList(accessToken);
-      const found = existingList.find((m) => m.name === menuName);
-      if (found) {
-        richMenuId = found.richMenuId;
-      } else {
-        richMenuId = await uploadRichMenuInstance(
-          accessToken,
-          menuName,
-          null,
-          buttons,
-          chatBarText,
-        );
-        logger.info(
-          "LineRichMenu",
-          `✅ 已建立動態分頁選單 [${menuName}] (Page ${currentPage + 1}/${totalPages}, ID: ${richMenuId})`,
-        );
-      }
-      dynamicMenuIdCache.set(hash, richMenuId);
-    }
-
-    await linkRichMenuToUser(userId, richMenuId);
-    return { ok: true, currentPage, totalPages };
-  } catch (err) {
-    logger.warn("LineRichMenu", `切換動態分頁選單失敗: ${err.message}`);
-    return false;
-  }
+  const buttons = buildSayModeButtonsArray(isFromSay2);
+  const newId = await uploadRichMenuInstance(
+    accessToken,
+    targetName,
+    null,
+    buttons,
+    "📢 語音廣播控制台",
+  );
+  logger.info(
+    "LineRichMenu",
+    `✅ 已建立 /say 動態選單 [${targetName}] (ID: ${newId})`,
+  );
+  return newId;
 }
 
 /**
@@ -794,7 +619,30 @@ async function rebuildRichMenu(targetUserId = null) {
 }
 
 /**
- * 任務完成或取消 (/CANCEL) 後，還原該用戶原本的個人化或預設主選單
+ * 進入 /say 互動模式時，即時為該用戶切換至 6 格廣播控制台
+ * (若由 /say2 進入，第2格自動反轉為 /say)
+ */
+async function switchLineRichMenuForSay(userId, currentMask = 1) {
+  const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
+  if (!accessToken || accessToken.length < 50 || !userId) return false;
+
+  try {
+    const isFromSay2 = currentMask === 2;
+    const sayMenuId = await ensureSayModeRichMenu(accessToken, isFromSay2);
+    await linkRichMenuToUser(userId, sayMenuId);
+    logger.info(
+      "LineRichMenu",
+      `🎛️ 已切換用戶 [${userId}] 至 /say 動態六宮格 (fromSay2=${isFromSay2})`,
+    );
+    return true;
+  } catch (err) {
+    logger.warn("LineRichMenu", `切換 /say 動態選單失敗: ${err.message}`);
+    return false;
+  }
+}
+
+/**
+ * 廣播完成或取消 (/CANCEL) 後，還原該用戶原本的個人化或預設主選單
  */
 async function restoreDefaultRichMenu(userId) {
   const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
@@ -808,6 +656,7 @@ async function restoreDefaultRichMenu(userId) {
     if (existingUserMenu) {
       await linkRichMenuToUser(userId, existingUserMenu.richMenuId);
     } else {
+      // 解除個人暫時選單覆蓋，自動退回全頻道預設選單 (DEFAULT_MENU_NAME)
       await fetch(`https://api.line.me/v2/bot/user/${userId}/richmenu`, {
         method: "DELETE",
         headers: { Authorization: `Bearer ${accessToken}` },
@@ -828,6 +677,6 @@ module.exports = {
   setupDefaultRichMenu,
   rebuildRichMenu,
   buildUserCustomRichMenu,
-  setDynamicPagedRichMenu,
+  switchLineRichMenuForSay,
   restoreDefaultRichMenu,
 };

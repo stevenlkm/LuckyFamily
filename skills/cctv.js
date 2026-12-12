@@ -2,243 +2,187 @@ const { execFile } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
-const logger = require("../utils/logger");
 
-let lineRichMenu = null;
-try {
-  lineRichMenu = require("../utils/lineRichMenu");
-} catch (e) {
-  logger.warn("CctvSkill", "未載入 lineRichMenu 模組");
-}
+/**
+ * 動態讀取環境變數並組裝 Tapo C245D 雙鏡頭 (廣角 + 追蹤) RTSP 串流設定
+ */
+function getCameras() {
+  const cctvUser = encodeURIComponent(process.env.CCTV_USER || "admin");
+  const cctvPass = encodeURIComponent(process.env.CCTV_PASS || "");
+  const cctvIp = process.env.CCTV_IP || "192.168.9.248";
+  const cctvPort = process.env.CCTV_PORT || "554";
 
-function isLinePlatform(msg) {
-  if (!msg) return false;
-  if (msg.platform && String(msg.platform).toLowerCase() === "line")
-    return true;
-  const cid = String(msg.chat?.id || "");
-  return cid.startsWith("U") || cid.startsWith("C") || cid.startsWith("R");
+  return {
+    stream1: {
+      name: process.env.CCTV_STREAM1_NAME || "廣角 (高清 2K - Stream 1)",
+      rtspUrl: `rtsp://${cctvUser}:${cctvPass}@${cctvIp}:${cctvPort}/stream1`,
+    },
+    stream2: {
+      name: process.env.CCTV_STREAM2_NAME || "廣角 (流暢 720P - Stream 2)",
+      rtspUrl: `rtsp://${cctvUser}:${cctvPass}@${cctvIp}:${cctvPort}/stream2`,
+    },
+    stream6: {
+      name: process.env.CCTV_STREAM6_NAME || "追蹤 (高清 2K - Stream 6)",
+      rtspUrl: `rtsp://${cctvUser}:${cctvPass}@${cctvIp}:${cctvPort}/stream6`,
+    },
+    stream7: {
+      name: process.env.CCTV_STREAM7_NAME || "追蹤 (流暢 720P - Stream 7)",
+      rtspUrl: `rtsp://${cctvUser}:${cctvPass}@${cctvIp}:${cctvPort}/stream7`,
+    },
+  };
 }
 
 /**
- * 解析 .env 中的 CCTV 鏡頭設定
- * 支援格式: RTSP_CAMERAS=大門:rtsp://...,客廳:rtsp://... 或單一 RTSP_URL
+ * 自動偵測 macOS 上 ffmpeg 的絕對路徑
  */
-function parseConfiguredCameras() {
-  const cameras = [];
-  const rawList = (
-    process.env.RTSP_CAMERAS ||
-    process.env.CCTV_CAMERAS ||
-    ""
-  ).trim();
-
-  if (rawList) {
-    const entries = rawList
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    entries.forEach((item, idx) => {
-      const colonIdx = item.indexOf(":");
-      if (
-        colonIdx > 0 &&
-        !item.startsWith("rtsp://") &&
-        !item.startsWith("http://")
-      ) {
-        const name = item.slice(0, colonIdx).trim();
-        const url = item.slice(colonIdx + 1).trim();
-        if (name && url) cameras.push({ id: idx + 1, name, url });
-      } else {
-        cameras.push({ id: idx + 1, name: `CAM ${idx + 1}`, url: item });
-      }
-    });
-  } else if ((process.env.RTSP_URL || "").trim()) {
-    cameras.push({ id: 1, name: "MAIN CAM", url: process.env.RTSP_URL.trim() });
-  }
-
-  return cameras;
+function getFfmpegBin() {
+  if (fs.existsSync("/opt/homebrew/bin/ffmpeg"))
+    return "/opt/homebrew/bin/ffmpeg";
+  if (fs.existsSync("/usr/local/bin/ffmpeg")) return "/usr/local/bin/ffmpeg";
+  return "ffmpeg";
 }
 
-function captureSnapshot(rtspUrl) {
-  return new Promise((resolve, reject) => {
-    const tmpImg = path.join(
-      os.tmpdir(),
-      `cctv_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.jpg`,
-    );
-    execFile(
-      "ffmpeg",
-      [
-        "-y",
-        "-rtsp_transport",
-        "tcp",
-        "-i",
-        rtspUrl,
-        "-frames:v",
-        "1",
-        "-q:v",
-        "2",
-        tmpImg,
-      ],
-      { timeout: 15000 },
-      (err) => {
-        if (err || !fs.existsSync(tmpImg)) {
-          return reject(new Error(err ? err.message : "無法擷取 CCTV 畫面"));
-        }
-        resolve(tmpImg);
-      },
-    );
-  });
-}
+/**
+ * 使用 ffmpeg 抓取 RTSP 即時單張截圖
+ */
+function captureRtspSnapshot(bot, chatId, camKey) {
+  const CAMERAS = getCameras();
+  const camInfo = CAMERAS[camKey];
 
-async function sendCameraSnapshot(bot, chatId, cam, lineMode) {
-  await bot.safeSendMessage(chatId, `📷 正在擷取 [${cam.name}] 即時畫面...`);
-  let imgPath = null;
-  try {
-    imgPath = await captureSnapshot(cam.url);
-    if (typeof bot.sendPhoto === "function") {
-      await bot.sendPhoto(chatId, imgPath, {
-        caption: `📹 ${cam.name} (${new Date().toLocaleTimeString("zh-HK")})`,
-      });
-    } else {
-      await bot.safeSendMessage(
-        chatId,
-        `✅ [${cam.name}] 畫面已擷取：${imgPath}`,
-      );
-    }
-  } catch (err) {
-    logger.error("CctvSkill", `擷取鏡頭 [${cam.name}] 失敗`, err);
-    await bot.safeSendMessage(
-      chatId,
-      `❌ 擷取 [${cam.name}] 畫面失敗: ${err.message}`,
-    );
-  } finally {
-    if (imgPath && fs.existsSync(imgPath)) {
-      setTimeout(() => {
-        try {
-          fs.unlinkSync(imgPath);
-        } catch (e) {}
-      }, 5000);
-    }
-    if (
-      lineMode &&
-      lineRichMenu &&
-      typeof lineRichMenu.restoreDefaultRichMenu === "function"
-    ) {
-      lineRichMenu.restoreDefaultRichMenu(chatId).catch(() => {});
-    }
-  }
-}
-
-async function promptLineCctvMenu(bot, chatId, cameras, page = 0) {
-  const menuItems = cameras.map((cam) => ({
-    title: cam.name.toUpperCase().slice(0, 11),
-    sub: `CAMERA #${cam.id}`,
-    icon: "cctv",
-    command: `/cctv ${cam.name}`,
-    action: {
-      type: "message",
-      label: cam.name.slice(0, 20),
-      text: `/cctv ${cam.name}`,
-    },
-  }));
-
-  let pageInfo = { currentPage: 0, totalPages: 1 };
-  if (
-    lineRichMenu &&
-    typeof lineRichMenu.setDynamicPagedRichMenu === "function"
-  ) {
-    const res = await lineRichMenu.setDynamicPagedRichMenu(
-      chatId,
-      menuItems,
-      page,
-      "/cctv_p",
-      "📹 CCTV 鏡頭選擇",
-    );
-    if (res && res.ok) pageInfo = res;
+  if (!camInfo) {
+    return bot.sendMessage(chatId, "❌ 找不到指定的 CCTV 串流設定。");
   }
 
-  const listText = cameras.map((c) => `• ${c.id}. ${c.name}`).join("\n");
-  const pageTag =
-    pageInfo.totalPages > 1
-      ? ` (第 ${pageInfo.currentPage + 1}/${pageInfo.totalPages} 頁)`
-      : "";
-
-  await bot.safeSendMessage(
-    chatId,
-    `📹 【CCTV 閉路電視監控】${pageTag}\n` +
-      `──────────────\n` +
-      `${listText}\n\n` +
-      `👇 請點選下方六宮格鏡頭查看即時畫面（或按 CANCEL 離開）：`,
+  const tmpFilePath = path.join(
+    os.tmpdir(),
+    `cctv_${camKey}_${Date.now()}.jpg`,
   );
-}
+  const taskId = `cctv_${Date.now()}`;
+  const ffmpegBin = getFfmpegBin();
 
-module.exports = {
-  name: "CCTV Monitor",
-  description: "擷取並傳送家居閉路電視即時畫面",
-  commands: [
-    {
-      cmd: "cctv_page",
-      desc: "切換 CCTV 動態選單分頁",
-      regex: /^\/cctv_p(\d+)$/i,
-      handler: (bot, msg, match) => {
-        const chatId = msg.chat.id;
-        const targetPage = parseInt(match[1], 10) || 0;
-        const cameras = parseConfiguredCameras();
-        if (cameras.length === 0) {
-          return bot.safeSendMessage(chatId, "⚠️ 系統尚未設定任何 CCTV 鏡頭。");
-        }
-        promptLineCctvMenu(bot, chatId, cameras, targetPage);
-      },
-    },
-    {
-      cmd: "cctv",
-      desc: "查看閉路電視即時畫面 (支援 `/cctv` 互動選單或 `/cctv 鏡頭名稱`)",
-      regex: /^\/cctv(?:\s+(.+))?$/i,
-      handler: async (bot, msg, match) => {
-        const chatId = msg.chat.id;
-        const lineMode = isLinePlatform(msg);
-        const query = match[1] ? match[1].trim() : null;
-        const cameras = parseConfiguredCameras();
+  bot.sendMessage(chatId, `📸 正在抓取【${camInfo.name}】即時畫面，請稍候...`);
 
-        if (cameras.length === 0) {
-          return bot.safeSendMessage(
+  // FFmpeg 9.0+ 相容參數 (-timeout 5000000 及 -update 1)
+  const ffmpegArgs = [
+    "-rtsp_transport",
+    "tcp",
+    "-timeout",
+    "5000000",
+    "-y",
+    "-i",
+    camInfo.rtspUrl,
+    "-vframes",
+    "1",
+    "-update",
+    "1",
+    "-q:v",
+    "2",
+    tmpFilePath,
+  ];
+
+  const childProc = execFile(
+    ffmpegBin,
+    ffmpegArgs,
+    { timeout: 10000 },
+    async (error, stdout, stderr) => {
+      bot.unregisterActiveTask(chatId, taskId);
+
+      try {
+        if (error) {
+          console.error("CCTV 抓圖失敗:", stderr || error.message);
+          return bot.sendMessage(
             chatId,
-            "⚠️ 系統尚未在 `.env` 設定 `RTSP_CAMERAS` 或 `RTSP_URL`。",
+            `❌ 抓取【${camInfo.name}】畫面失敗！\n\n原因：RTSP 連線超時或 IP/密碼不正確。\n💡 請檢查 \`.env\` 內 \`CCTV_USER\` / \`CCTV_PASS\` 及 \`CCTV_IP\` 設定。`,
           );
         }
 
-        // 若僅有 1 個鏡頭或有指定鏡頭名稱，直接截圖
-        if (query || cameras.length === 1) {
-          let targetCam = cameras[0];
-          if (query) {
-            const qLow = query.toLowerCase();
-            const found = cameras.find(
-              (c) =>
-                String(c.id) === qLow ||
-                c.name.toLowerCase() === qLow ||
-                c.name.toLowerCase().includes(qLow),
-            );
-            if (!found) {
-              return bot.safeSendMessage(
-                chatId,
-                `⚠️ 找不到名稱為「${query}」的鏡頭。\n可用鏡頭：${cameras.map((c) => c.name).join("、")}`,
-              );
-            }
-            targetCam = found;
-          }
-          return sendCameraSnapshot(bot, chatId, targetCam, lineMode);
+        if (!fs.existsSync(tmpFilePath)) {
+          return bot.sendMessage(chatId, "❌ 抓圖失敗：找不到截圖檔案。");
         }
 
-        // 多鏡頭且未指定名稱：LINE 平台開啟動態分頁六宮格選單
-        if (lineMode) {
-          return promptLineCctvMenu(bot, chatId, cameras, 0);
+        // 使用 fs.createReadStream 確保二進制流 100% 成功傳送至 Telegram
+        await bot.sendPhoto(chatId, fs.createReadStream(tmpFilePath), {
+          caption: `📹 *${camInfo.name}* 即時截圖\n⏰ 抓取時間: ${new Date().toLocaleString("zh-HK")}`,
+          parse_mode: "Markdown",
+        });
+      } catch (err) {
+        console.error("傳送 CCTV 照片失敗:", err);
+        bot.sendMessage(chatId, `❌ 傳送照片失敗: ${err.message}`);
+      } finally {
+        if (fs.existsSync(tmpFilePath)) {
+          fs.unlink(tmpFilePath, () => {});
         }
+      }
+    },
+  );
 
-        // Telegram 平台列出鏡頭清單
-        const list = cameras.map((c) => `• \`/cctv ${c.name}\``).join("\n");
-        return bot.safeSendMessage(
-          chatId,
-          `📹 *可用 CCTV 鏡頭清單：*\n${list}`,
-          { parse_mode: "Markdown" },
-        );
+  // 註冊至 Task Manager，支援 /stop 中斷
+  bot.registerActiveTask(chatId, taskId, () => {
+    try {
+      childProc.kill("SIGKILL");
+    } catch (e) {}
+    if (fs.existsSync(tmpFilePath)) {
+      try {
+        fs.unlinkSync(tmpFilePath);
+      } catch (e) {}
+    }
+    bot.sendMessage(chatId, "🛑 CCTV 抓圖已被取消。");
+  });
+}
+
+module.exports = {
+  name: "CCTV Camera",
+  description: "家居 CCTV 即時畫面抓取",
+  getCameras,
+  captureRtspSnapshot,
+  commands: [
+    {
+      cmd: "cctv",
+      desc: "獲取即時 CCTV 截圖 (別名: /cam, 支援 Tapo C245D 廣角/追蹤雙鏡頭)",
+      regex: /^\/(cctv|cam)(?:\s+(.+))?$/,
+      handler: (bot, msg, match) => {
+        const chatId = msg.chat.id;
+        const targetCam = match[2] ? match[2].trim().toLowerCase() : null;
+        const CAMERAS = getCameras();
+
+        if (targetCam && CAMERAS[targetCam]) {
+          captureRtspSnapshot(bot, chatId, targetCam);
+        } else {
+          // 2x2 按鈕矩陣：廣角鏡頭 (stream1/2) + 追蹤鏡頭 (stream6/7)
+          const inlineKeyboard = [
+            [
+              {
+                text: `📷 ${CAMERAS["stream1"].name}`,
+                callback_data: "cctv_stream1",
+              },
+              {
+                text: `📷 ${CAMERAS["stream2"].name}`,
+                callback_data: "cctv_stream2",
+              },
+            ],
+            [
+              {
+                text: `🎯 ${CAMERAS["stream6"].name}`,
+                callback_data: "cctv_stream6",
+              },
+              {
+                text: `🎯 ${CAMERAS["stream7"].name}`,
+                callback_data: "cctv_stream7",
+              },
+            ],
+          ];
+
+          bot.sendMessage(
+            chatId,
+            "📹 *請選擇要查看嘅 Tapo C245D 鏡頭與畫質：*",
+            {
+              parse_mode: "Markdown",
+              reply_markup: {
+                inline_keyboard: inlineKeyboard,
+              },
+            },
+          );
+        }
       },
     },
   ],
