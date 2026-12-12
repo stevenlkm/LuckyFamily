@@ -25,79 +25,119 @@ function extractSenderMeta(msg) {
 }
 
 /**
- * 核心廣播功能 (播報成功後向其他 ALLOWED_TELEGRAM_IDS 彙報，並將發送者資訊傳遞給後續 AI 分析)
+ * 執行單一音訊裝置的 say 播報 (失敗時自動降級為系統預設輸出)
  */
-function broadcastText(bot, msg, textToSay) {
+function playSayOnDevice(device, voice, textToSay) {
+  return new Promise((resolve, reject) => {
+    const args = [];
+    if (device) {
+      args.push("-a", device);
+    }
+    args.push("-v", voice, textToSay);
+
+    execFile("say", args, (error) => {
+      if (error) {
+        logger.warn(
+          "TtsSkill",
+          `裝置 [${device || "預設"}] 使用語音 ${voice} 失敗: ${error.message}`,
+        );
+        // 若指定裝置失敗，僅在無指定裝置時降級預設輸出；多裝置模式下避免重複從同一喇叭出聲
+        if (!device) {
+          return execFile("say", [textToSay], (fallbackErr) => {
+            if (fallbackErr) return reject(fallbackErr);
+            resolve();
+          });
+        }
+        return reject(error);
+      }
+      resolve();
+    });
+  });
+}
+
+/**
+ * 核心廣播功能 (支援 TTS_AUDIO_DEVICES 多裝置同時並行播報，解決多重輸出裝置藍牙無聲問題)
+ */
+async function broadcastText(bot, msg, textToSay) {
   const chatId = msg.chat.id;
   const hasChinese = /[\u4e00-\u9fff]/.test(textToSay);
   const voice = hasChinese ? "Sin-Ji" : "Samantha";
   const senderMeta = extractSenderMeta(msg);
 
+  const rawDevices = (
+    process.env.TTS_AUDIO_DEVICES ||
+    process.env.TTS_AUDIO_DEVICE ||
+    ""
+  ).trim();
+  const deviceList = rawDevices
+    ? rawDevices
+        .split(",")
+        .map((d) => d.trim())
+        .filter((d) => d.length > 0)
+    : [""];
+
   lastSpokenText = textToSay;
+  const deviceLabel = rawDevices
+    ? ` [目標裝置: ${deviceList.join(" + ")}]`
+    : "";
   logger.task(
     chatId,
     "tts",
-    `[${senderMeta.platform}] ${senderMeta.displayName} 執行 say 語音廣播: "${textToSay}"`,
+    `[${senderMeta.platform}] ${senderMeta.displayName} 執行 say 語音廣播${deviceLabel}: "${textToSay}"`,
   );
 
-  const onBroadcastSuccess = async (langLabel) => {
-    // 1. 回覆發起指令的原用戶
-    await bot.safeSendMessage(
-      chatId,
-      `🔊 已在 Mac Studio 廣播 (${langLabel}): "${textToSay}"`,
-    );
+  // 並行向所有指定裝置發送 say 指令，實現 Mac Studio 喇叭 + Baby Room 同步廣播
+  const results = await Promise.allSettled(
+    deviceList.map((dev) => playSayOnDevice(dev, voice, textToSay)),
+  );
 
-    // 2. 向其他 ALLOWED_TELEGRAM_IDS 彙報誰在哪個平台講了什麼 (若原發送者在 Telegram 則自動排除本人)
-    if (typeof bot.broadcastToAllowedTelegramUsers === "function") {
-      const auditReport =
-        `📢 *語音廣播系統通知 (/say)*\n` +
-        `• *平台來源*：${senderMeta.platform}\n` +
-        `• *發送用戶*：${senderMeta.displayName} (\`${senderMeta.userId}\`)\n` +
-        `• *廣播內容*：「${textToSay}」`;
+  const anySuccess = results.some((r) => r.status === "fulfilled");
 
-      const excludeId = senderMeta.platform === "Telegram" ? chatId : null;
-      bot
-        .broadcastToAllowedTelegramUsers(
-          auditReport,
-          { parse_mode: "Markdown" },
-          excludeId,
-        )
-        .catch((err) => {
-          logger.error("TtsSkill", "發送 /say 審計通知至白名單用戶失敗", err);
-        });
+  if (!anySuccess) {
+    // 若所有指定藍牙/外置裝置均離線失敗，最後保底使用系統預設喇叭播報一次
+    try {
+      await playSayOnDevice("", voice, textToSay);
+    } catch (finalErr) {
+      logger.error("TtsSkill", "say 指令徹底廣播失敗", finalErr);
+      return bot.safeSendMessage(chatId, `❌ 廣播失敗: ${finalErr.message}`);
     }
+  }
 
-    // 3. 非同步獨立連動現場錄音與 AI 分析，並帶入 senderMeta 供 AI 分析完成後一併轉發給其他白名單用戶
-    recordSkill
-      .startRecordTask(bot, msg, 60, textToSay, senderMeta)
+  const langName = hasChinese ? "廣東話" : "英文";
+  logger.info("TtsSkill", `廣播 (${langName}) 成功完成: "${textToSay}"`);
+
+  // 1. 回覆發起指令的原用戶
+  await bot.safeSendMessage(
+    chatId,
+    `🔊 已在 Mac Studio 廣播 (${langName}): "${textToSay}"`,
+  );
+
+  // 2. 向其他 ALLOWED_TELEGRAM_IDS 彙報誰在哪個平台講了什麼 (排除發送者本人)
+  if (typeof bot.broadcastToAllowedTelegramUsers === "function") {
+    const auditReport =
+      `📢 *語音廣播系統通知 (/say)*\n` +
+      `• *平台來源*：${senderMeta.platform}\n` +
+      `• *發送用戶*：${senderMeta.displayName} (\`${senderMeta.userId}\`)\n` +
+      `• *廣播內容*：「${textToSay}」`;
+
+    const excludeId = senderMeta.platform === "Telegram" ? chatId : null;
+    bot
+      .broadcastToAllowedTelegramUsers(
+        auditReport,
+        { parse_mode: "Markdown" },
+        excludeId,
+      )
       .catch((err) => {
-        logger.error("TtsSkill", "廣播後連動錄音發生非同步異常", err);
+        logger.error("TtsSkill", "發送 /say 審計通知至白名單用戶失敗", err);
       });
-  };
+  }
 
-  execFile("say", ["-v", voice, textToSay], async (error) => {
-    if (error) {
-      logger.warn(
-        "TtsSkill",
-        `指定語音 ${voice} 廣播失敗，降級為預設語音: ${error.message}`,
-      );
-      return execFile("say", [textToSay], async (fallbackErr) => {
-        if (fallbackErr) {
-          logger.error("TtsSkill", "say 指令徹底廣播失敗", fallbackErr);
-          return bot.safeSendMessage(
-            chatId,
-            `❌ 廣播失敗: ${fallbackErr.message}`,
-          );
-        }
-        logger.info("TtsSkill", `廣播 (預設語音) 成功完成: "${textToSay}"`);
-        await onBroadcastSuccess("預設語音");
-      });
-    }
-
-    const langName = hasChinese ? "廣東話" : "英文";
-    logger.info("TtsSkill", `廣播 (${langName}) 成功完成: "${textToSay}"`);
-    await onBroadcastSuccess(langName);
-  });
+  // 3. 非同步獨立連動現場錄音與 AI 分析
+  recordSkill
+    .startRecordTask(bot, msg, null, textToSay, senderMeta)
+    .catch((err) => {
+      logger.error("TtsSkill", "廣播後連動錄音發生非同步異常", err);
+    });
 }
 
 module.exports = {
