@@ -230,7 +230,8 @@ function createLineBotAdapter(tgBot, replyState) {
       return { message_id: `line_skip_${Date.now()}`, chat: { id: chatId } };
     }
 
-    const quickReply = convertKeyboardToQuickReply(options.reply_markup);
+    const quickReply =
+      options.quickReply || convertKeyboardToQuickReply(options.reply_markup);
     const msgPayload = { type: "text", text: cleanText };
     if (quickReply) msgPayload.quickReply = quickReply;
 
@@ -549,13 +550,28 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
     const data = event.postback.data;
     logger.info("LineBot", `收到 Postback [User:${userId}]: ${data}`);
 
+    if (data.startsWith("noop_")) {
+      return;
+    }
+
     const fakeQuery = {
       id: `line_cb_${Date.now()}`,
       message: { chat: { id: userId } },
       data: data,
     };
 
-    if (data.startsWith("cctv_")) {
+    if (data.startsWith("rm_page:")) {
+      const targetPage = parseInt(data.slice("rm_page:".length), 10);
+      if (!isNaN(targetPage)) {
+        await lineRichMenu.switchDynamicMenuPage(userId, targetPage);
+      }
+      return;
+    } else if (data.startsWith("devmenu_")) {
+      const deviceId = data.replace("devmenu_", "");
+      const deviceModule = require("../skills/device");
+      await deviceModule.handleDeviceMenuSelect(lineAdapter, userId, deviceId);
+      return;
+    } else if (data.startsWith("cctv_")) {
       const camKey = data.replace("cctv_", "");
       const cctvModule = require("../skills/cctv");
       cctvModule.captureRtspSnapshot(lineAdapter, userId, camKey);
@@ -660,12 +676,22 @@ async function handleLineEvent(event, tgBot, loadedSkills) {
       return;
     }
 
-    // 2. 檢查一般多輪對話等待狀態 (如 /say, /google, /print)
+    // 2. 檢查一般多輪對話等待狀態 (如 /google, /print)
     if (pendingReplyMap.has(userId)) {
       const listener = pendingReplyMap.get(userId);
       pendingReplyMap.delete(userId);
       listener(fakeMsg);
       if (!text.startsWith("/")) return;
+    }
+
+    // 3. 檢查 LINE /say 等待輸入廣播內容狀態
+    if (msgType === "text") {
+      const ttsSkill = loadedSkills.find(
+        (s) => typeof s.consumePendingLineSay === "function",
+      );
+      if (ttsSkill && ttsSkill.consumePendingLineSay(lineAdapter, fakeMsg)) {
+        return;
+      }
     }
 
     if (msgType !== "text") return;

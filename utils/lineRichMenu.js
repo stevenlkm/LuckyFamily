@@ -1,4 +1,5 @@
 const zlib = require("zlib");
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const logger = require("./logger");
@@ -74,6 +75,16 @@ const FONT_5X7 = {
   8: ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
   9: ["01110", "10001", "10001", "01111", "00001", "00001", "01110"],
   "/": ["00001", "00010", "00010", "00100", "01000", "01000", "10000"],
+  "-": ["00000", "00000", "00000", "11111", "00000", "00000", "00000"],
+  "+": ["00000", "00100", "00100", "11111", "00100", "00100", "00000"],
+  ":": ["00000", "00100", "00100", "00000", "00100", "00100", "00000"],
+  ".": ["00000", "00000", "00000", "00000", "00000", "00100", "00100"],
+  "_": ["00000", "00000", "00000", "00000", "00000", "00000", "11111"],
+  ">": ["10000", "01000", "00100", "00010", "00100", "01000", "10000"],
+  "<": ["00010", "00100", "01000", "10000", "01000", "00100", "00010"],
+  "(": ["00010", "00100", "01000", "01000", "01000", "00100", "00010"],
+  ")": ["01000", "00100", "00010", "00010", "00010", "00100", "01000"],
+  "&": ["01100", "10010", "10100", "01000", "10101", "10010", "01101"],
   " ": ["00000", "00000", "00000", "00000", "00000", "00000", "00000"],
 };
 
@@ -262,9 +273,11 @@ function generateRichMenuPngBuffer(menuButtons) {
     strokeRect(x, y, w, h, 3, 212, 175, 55);
 
     const cx = b.x + Math.floor(b.width / 2);
-    drawIcon(btn.icon, cx, b.y + 135);
-    drawText(btn.title, cx, b.y + 215, 6, 245, 215, 115);
-    drawText(btn.sub, cx, b.y + 285, 3, 170, 180, 195);
+    if (!btn.empty) {
+      drawIcon(btn.icon, cx, b.y + 135);
+      drawText(btn.title, cx, b.y + 215, 6, 245, 215, 115);
+      drawText(btn.sub, cx, b.y + 285, 3, 170, 180, 195);
+    }
   });
 
   const crcTable = new Uint32Array(256);
@@ -332,15 +345,318 @@ async function deleteRichMenu(accessToken, richMenuId) {
 
 async function linkRichMenuToUser(userId, richMenuId) {
   const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
-  if (!accessToken || !userId || !richMenuId) return;
+  if (!accessToken || !userId || !richMenuId) return false;
 
-  await fetch(
+  const res = await fetch(
     `https://api.line.me/v2/bot/user/${userId}/richmenu/${richMenuId}`,
     {
       method: "POST",
       headers: { Authorization: `Bearer ${accessToken}` },
     },
   );
+  return res.ok;
+}
+
+async function unlinkRichMenuFromUser(userId) {
+  const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
+  if (!accessToken || !userId) return false;
+
+  const res = await fetch(
+    `https://api.line.me/v2/bot/user/${userId}/richmenu`,
+    {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${accessToken}` },
+    },
+  );
+  return res.ok;
+}
+
+// MD5 -> richMenuId 快取與用戶分頁狀態
+const dynamicMenuCache = new Map();
+const userDynamicMenuState = new Map();
+
+function sanitizeAscii(text, maxLen = 12) {
+  return String(text || "")
+    .replace(/[^\x20-\x7E]/g, "")
+    .trim()
+    .toUpperCase()
+    .substring(0, maxLen);
+}
+
+function makeCancelSlot() {
+  return {
+    title: "CANCEL",
+    sub: "BACK TO MENU",
+    icon: "stop",
+    action: { type: "message", label: "CANCEL", text: "/cancel" },
+  };
+}
+
+function makeEmptySlot() {
+  return {
+    empty: true,
+    title: "",
+    sub: "",
+    icon: "dev",
+    action: { type: "postback", label: "EMPTY", data: "noop_empty" },
+  };
+}
+
+function makePageNavSlot(label, sub, targetPage) {
+  return {
+    title: label,
+    sub,
+    icon: "repeat",
+    action: {
+      type: "postback",
+      label,
+      data: `rm_page:${targetPage}`,
+    },
+  };
+}
+
+/**
+ * 通用「六宮格分頁永久原則」排版器：
+ * - 若選項 <= 4（且無固定第5/6格特殊定義）：單頁顯示，第 6 格固定為 /CANCEL
+ * - 若有 customSlots (e.g. /say 單頁第5格 /CANCEL, 第6格 HELP)：單頁顯示
+ * - 若需要多頁分頁：
+ *   - 第 1 頁：格 1~4 出 4 個選項，格 5 = 下一頁，格 6 = /CANCEL
+ *   - 第 2 頁及中間頁：格 1~3 出 3 個選項，格 4 = 上一頁，格 5 = 下一頁，格 6 = /CANCEL
+ *   - 最後一頁：格 1~4 最多出 4 個選項，格 5 = 上一頁，格 6 = /CANCEL
+ */
+function paginateGridOptions(options, config = {}) {
+  const list = Array.isArray(options) ? options : [];
+  const forcePaginate = Boolean(config.forcePaginate);
+  const singlePageSlot5 = config.singlePageSlot5 || null;
+  const singlePageSlot6 = config.singlePageSlot6 || null;
+
+  if (!forcePaginate && list.length <= 4) {
+    const slots = [
+      list[0] || makeEmptySlot(),
+      list[1] || makeEmptySlot(),
+      list[2] || makeEmptySlot(),
+      list[3] || makeEmptySlot(),
+      singlePageSlot5 || makeEmptySlot(),
+      singlePageSlot6 || makeCancelSlot(),
+    ];
+    return [slots];
+  }
+
+  const pages = [];
+  let offset = 0;
+  let pageIdx = 0;
+
+  while (offset < list.length) {
+    const remaining = list.length - offset;
+
+    if (pageIdx === 0) {
+      const slice = list.slice(offset, offset + 4);
+      offset += slice.length;
+      const slots = [
+        slice[0] || makeEmptySlot(),
+        slice[1] || makeEmptySlot(),
+        slice[2] || makeEmptySlot(),
+        slice[3] || makeEmptySlot(),
+        offset < list.length ? makePageNavSlot("NEXT >", "NEXT PAGE", 1) : makeEmptySlot(),
+        makeCancelSlot(),
+      ];
+      pages.push(slots);
+    } else if (remaining <= 4) {
+      const slice = list.slice(offset, offset + 4);
+      offset += slice.length;
+      const slots = [
+        slice[0] || makeEmptySlot(),
+        slice[1] || makeEmptySlot(),
+        slice[2] || makeEmptySlot(),
+        slice[3] || makeEmptySlot(),
+        makePageNavSlot("< PREV", "PREV PAGE", pageIdx - 1),
+        makeCancelSlot(),
+      ];
+      pages.push(slots);
+    } else {
+      const slice = list.slice(offset, offset + 3);
+      offset += slice.length;
+      const slots = [
+        slice[0] || makeEmptySlot(),
+        slice[1] || makeEmptySlot(),
+        slice[2] || makeEmptySlot(),
+        makePageNavSlot("< PREV", "PREV PAGE", pageIdx - 1),
+        makePageNavSlot("NEXT >", "NEXT PAGE", pageIdx + 1),
+        makeCancelSlot(),
+      ];
+      pages.push(slots);
+    }
+
+    pageIdx += 1;
+  }
+
+  return pages;
+}
+
+async function getOrCreateDynamicRichMenu(slots, chatBarText = "🎛️ 動態功能選單") {
+  const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
+  if (!accessToken || accessToken.length < 50) return null;
+
+  const normalized = slots.map((s, idx) => ({
+    empty: Boolean(s.empty),
+    title: s.empty ? "" : sanitizeAscii(s.title, 12) || `ITEM ${idx + 1}`,
+    sub: s.empty ? "" : sanitizeAscii(s.sub, 18) || "",
+    icon: s.icon || "dev",
+    action: s.action,
+    bounds: GRID_BOUNDS[idx],
+  }));
+
+  const hash = crypto
+    .createHash("md5")
+    .update(JSON.stringify({ v: 1, chatBarText, normalized }))
+    .digest("hex")
+    .slice(0, 16);
+
+  if (dynamicMenuCache.has(hash)) {
+    return dynamicMenuCache.get(hash);
+  }
+
+  const menuName = `LF_DYN_${hash}`;
+  const existingList = await getRichMenuList(accessToken);
+  const found = existingList.find((m) => m.name === menuName);
+  if (found) {
+    dynamicMenuCache.set(hash, found.richMenuId);
+    return found.richMenuId;
+  }
+
+  const payload = {
+    size: { width: MENU_WIDTH, height: MENU_HEIGHT },
+    selected: true,
+    name: menuName,
+    chatBarText: String(chatBarText).substring(0, 14),
+    areas: normalized.map((btn) => ({
+      bounds: btn.bounds,
+      action: btn.action,
+    })),
+  };
+
+  const createRes = await fetch("https://api.line.me/v2/bot/richmenu", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  if (!createRes.ok) {
+    const errText = await createRes.text();
+    throw new Error(`建立動態 Rich Menu 失敗: ${errText}`);
+  }
+
+  const { richMenuId } = await createRes.json();
+  const imgBuffer = generateRichMenuPngBuffer(normalized);
+
+  const uploadRes = await fetch(
+    `https://api-data.line.me/v2/bot/richmenu/${richMenuId}/content`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "image/png",
+        Authorization: `Bearer ${accessToken}`,
+      },
+      body: imgBuffer,
+    },
+  );
+  if (!uploadRes.ok) {
+    const errText = await uploadRes.text();
+    throw new Error(`上傳動態 Rich Menu 圖片失敗: ${errText}`);
+  }
+
+  dynamicMenuCache.set(hash, richMenuId);
+  return richMenuId;
+}
+
+async function applyDynamicMenuPage(userId, pages, pageIdx, chatBarText) {
+  const safeIdx = Math.max(0, Math.min(pageIdx, pages.length - 1));
+  const richMenuId = await getOrCreateDynamicRichMenu(
+    pages[safeIdx],
+    chatBarText,
+  );
+  if (!richMenuId) return null;
+
+  const linked = await linkRichMenuToUser(userId, richMenuId);
+  if (!linked) {
+    // 若快取的 richMenuId 已失效，清除快取後重試一次
+    for (const [k, v] of dynamicMenuCache.entries()) {
+      if (v === richMenuId) dynamicMenuCache.delete(k);
+    }
+    const retryId = await getOrCreateDynamicRichMenu(pages[safeIdx], chatBarText);
+    if (retryId) await linkRichMenuToUser(userId, retryId);
+  }
+  return richMenuId;
+}
+
+async function showDynamicPaginatedMenu(userId, options, config = {}) {
+  try {
+    const pages = paginateGridOptions(options, config);
+    const chatBarText = config.chatBarText || "🎛️ 功能選單";
+    userDynamicMenuState.set(userId, {
+      pages,
+      currentPage: 0,
+      chatBarText,
+    });
+    return await applyDynamicMenuPage(userId, pages, 0, chatBarText);
+  } catch (err) {
+    logger.error("LineRichMenu", `切換動態分頁選單失敗 [User:${userId}]`, err);
+    return null;
+  }
+}
+
+async function switchDynamicMenuPage(userId, targetPage) {
+  const state = userDynamicMenuState.get(userId);
+  if (!state || !Array.isArray(state.pages) || state.pages.length === 0) {
+    return null;
+  }
+  const nextIdx = Math.max(0, Math.min(targetPage, state.pages.length - 1));
+  state.currentPage = nextIdx;
+  return await applyDynamicMenuPage(
+    userId,
+    state.pages,
+    nextIdx,
+    state.chatBarText,
+  );
+}
+
+function hasDynamicMenu(userId) {
+  return userDynamicMenuState.has(userId);
+}
+
+/**
+ * 還原用戶主選單：優先還原用戶自訂選單，否則解除個人覆蓋退回預設選單
+ */
+async function restoreDefaultRichMenu(userId) {
+  if (!userId) return false;
+  userDynamicMenuState.delete(userId);
+
+  const accessToken = process.env.LINE_CHANNEL_ACCESS_TOKEN;
+  if (!accessToken || accessToken.length < 50) return false;
+
+  try {
+    const savedConfigs = loadUserMenuConfigs();
+    const customFive = savedConfigs[userId];
+    if (Array.isArray(customFive) && customFive.length === 5) {
+      const userMenuName = `LuckyFamily_User_${userId}`;
+      const existingList = await getRichMenuList(accessToken);
+      const found = existingList.find((m) => m.name === userMenuName);
+      if (found) {
+        await linkRichMenuToUser(userId, found.richMenuId);
+      } else {
+        await buildUserCustomRichMenu(userId, customFive);
+      }
+      return true;
+    }
+
+    await unlinkRichMenuFromUser(userId);
+    return true;
+  } catch (err) {
+    logger.error("LineRichMenu", `還原預設選單失敗 [User:${userId}]`, err);
+    return false;
+  }
 }
 
 /**
@@ -500,4 +816,10 @@ module.exports = {
   setupDefaultRichMenu,
   rebuildRichMenu,
   buildUserCustomRichMenu,
+  paginateGridOptions,
+  showDynamicPaginatedMenu,
+  switchDynamicMenuPage,
+  restoreDefaultRichMenu,
+  hasDynamicMenu,
+  sanitizeAscii,
 };

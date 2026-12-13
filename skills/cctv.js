@@ -2,6 +2,15 @@ const { execFile } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
+const lineRichMenu = require("../utils/lineRichMenu");
+
+function isLineChat(msg, chatId) {
+  if (msg && msg.platform && String(msg.platform).toLowerCase() === "line") {
+    return true;
+  }
+  const cid = String(chatId || "");
+  return cid.startsWith("U") || cid.startsWith("C") || cid.startsWith("R");
+}
 
 /**
  * 動態讀取環境變數並組裝 Tapo C245D 雙鏡頭 (廣角 + 追蹤) RTSP 串流設定
@@ -46,6 +55,10 @@ function getFfmpegBin() {
  * 使用 ffmpeg 抓取 RTSP 即時單張截圖
  */
 function captureRtspSnapshot(bot, chatId, camKey) {
+  if (lineRichMenu.hasDynamicMenu(chatId)) {
+    lineRichMenu.restoreDefaultRichMenu(chatId).catch(() => {});
+  }
+
   const CAMERAS = getCameras();
   const camInfo = CAMERAS[camKey];
 
@@ -140,13 +153,36 @@ module.exports = {
       cmd: "cctv",
       desc: "獲取即時 CCTV 截圖 (別名: /cam, 支援 Tapo C245D 廣角/追蹤雙鏡頭)",
       regex: /^\/(cctv|cam)(?:\s+(.+))?$/,
-      handler: (bot, msg, match) => {
+      handler: async (bot, msg, match) => {
         const chatId = msg.chat.id;
         const targetCam = match[2] ? match[2].trim().toLowerCase() : null;
         const CAMERAS = getCameras();
 
         if (targetCam && CAMERAS[targetCam]) {
           captureRtspSnapshot(bot, chatId, targetCam);
+        } else if (isLineChat(msg, chatId)) {
+          const options = Object.entries(CAMERAS).map(([camKey, camInfo]) => ({
+            title: camKey.toUpperCase(),
+            sub: lineRichMenu.sanitizeAscii(camInfo.name, 18) || "RTSP CAMERA",
+            icon: "cctv",
+            action: {
+              type: "postback",
+              label: camKey,
+              data: `cctv_${camKey}`,
+            },
+          }));
+
+          await lineRichMenu.showDynamicPaginatedMenu(chatId, options, {
+            chatBarText: "📹 選擇 CCTV 鏡頭",
+          });
+
+          const camListText = Object.entries(CAMERAS)
+            .map(([k, v]) => `• ${v.name} (/cctv ${k})`)
+            .join("\n");
+          bot.sendMessage(
+            chatId,
+            `📹 請從下方六宮格選單選擇要查看嘅 Tapo C245D 鏡頭與畫質：\n\n${camListText}`,
+          );
         } else {
           // 2x2 按鈕矩陣：廣角鏡頭 (stream1/2) + 追蹤鏡頭 (stream6/7)
           const inlineKeyboard = [

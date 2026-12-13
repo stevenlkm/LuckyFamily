@@ -4,6 +4,7 @@ const path = require("path");
 const os = require("os");
 const recordSkill = require("./record");
 const logger = require("../utils/logger");
+const lineRichMenu = require("../utils/lineRichMenu");
 
 let googleCast = null;
 try {
@@ -261,7 +262,6 @@ async function broadcastText(bot, msg, textToSay, customMask = null) {
       buildBitmaskHelpText(lineMode),
       lineMode
         ? {
-            inputOption: "openKeyboard",
             quickReply: buildLineQuickReplyItems(),
           }
         : { parse_mode: "Markdown" },
@@ -280,7 +280,6 @@ async function broadcastText(bot, msg, textToSay, customMask = null) {
       warnMsg,
       lineMode
         ? {
-            inputOption: "openKeyboard",
             quickReply: buildLineQuickReplyItems(),
           }
         : { parse_mode: "Markdown" },
@@ -410,10 +409,18 @@ async function broadcastText(bot, msg, textToSay, customMask = null) {
   }
 }
 
+function clearPendingLineSay(chatId) {
+  const prev = pendingLineSaySessions.get(chatId);
+  if (!prev) return false;
+  if (prev.timer) clearTimeout(prev.timer);
+  pendingLineSaySessions.delete(chatId);
+  return true;
+}
+
 /**
- * 處理 LINE 平台分步輸入廣播內容 (自動收起 Rich Menu 並開啟正常系統鍵盤)
+ * 處理 LINE 平台分步輸入廣播內容 (切換動態六宮格選單並等待文字輸入)
  */
-function promptLineInteractiveSay(bot, msg, maskParam) {
+async function promptLineInteractiveSay(bot, msg, maskParam) {
   const chatId = msg.chat.id;
   const effectiveMask =
     maskParam !== null
@@ -422,25 +429,96 @@ function promptLineInteractiveSay(bot, msg, maskParam) {
   const { activeLabels } = resolveTargetsByBitmask(effectiveMask);
   const targetDesc = activeLabels.join(" + ") || `編號 ${effectiveMask}`;
 
-  // 清除該用戶舊的等待狀態
-  const prev = pendingLineSaySessions.get(chatId);
-  if (prev && prev.timer) clearTimeout(prev.timer);
+  clearPendingLineSay(chatId);
 
-  // 組合 LINE 專屬提示訊息：先列出最基本設備清單，再附上詳細用法說明
+  const configuredCast =
+    googleCast && typeof googleCast.parseConfiguredCastDevices === "function"
+      ? googleCast.parseConfiguredCastDevices()
+      : [];
+
+  // 動態排除與順序替換：若從 /sayX (X !== 1) 進入，排除 /sayX 並排入 /say
+  const candidates = [];
+  if (maskParam !== null && maskParam !== 1) {
+    candidates.push({ bit: 1, cmd: "/say", name: "MAC STUDIO" });
+    for (const d of configuredCast) {
+      if (d.bit !== maskParam) {
+        candidates.push({ bit: d.bit, cmd: `/say${d.bit}`, name: d.name });
+      }
+    }
+  } else {
+    for (const d of configuredCast) {
+      candidates.push({ bit: d.bit, cmd: `/say${d.bit}`, name: d.name });
+    }
+  }
+
+  const keyboardOption = {
+    title: "KEYBOARD",
+    sub: "OPEN KEYBOARD",
+    icon: "say",
+    action: {
+      type: "postback",
+      label: "打開鍵盤輸入訊息",
+      data: "noop_open_keyboard",
+      inputOption: "openKeyboard",
+    },
+  };
+
+  const targetOptions = candidates.map((c) => ({
+    title: c.cmd.toUpperCase(),
+    sub: lineRichMenu.sanitizeAscii(c.name, 16) || `BIT ${c.bit}`,
+    icon: "say",
+    action: {
+      type: "message",
+      label: c.cmd,
+      text: c.cmd,
+    },
+  }));
+
+  const baseOptions = [keyboardOption, ...targetOptions];
+  const helpOption = {
+    title: "HELP",
+    sub: "BITMASK GUIDE",
+    icon: "help",
+    action: { type: "message", label: "HELP", text: "/say0" },
+  };
+
+  if (baseOptions.length <= 4) {
+    await lineRichMenu.showDynamicPaginatedMenu(chatId, baseOptions, {
+      chatBarText: "🗣️ 語音廣播選單",
+      singlePageSlot5: {
+        title: "CANCEL",
+        sub: "BACK TO MENU",
+        icon: "stop",
+        action: { type: "message", label: "CANCEL", text: "/cancel" },
+      },
+      singlePageSlot6: helpOption,
+    });
+  } else {
+    await lineRichMenu.showDynamicPaginatedMenu(
+      chatId,
+      [...baseOptions, helpOption],
+      {
+        forcePaginate: true,
+        chatBarText: "🗣️ 語音廣播選單",
+      },
+    );
+  }
+
   const promptText =
     `📢 【語音廣播】目標：${targetDesc}\n` +
     `──────────────\n` +
     `${buildBitmaskHelpText(true)}`;
 
-  // 透過 inputOption: 'openKeyboard' 通知 LINE App 自動收起選單並彈出正常文字輸入鍵盤
-  bot.safeSendMessage(chatId, promptText, {
-    inputOption: "openKeyboard",
+  await bot.safeSendMessage(chatId, promptText, {
     quickReply: buildLineQuickReplyItems(),
   });
 
   // 註冊 60 秒內接收用戶下一條文字訊息作為廣播內容
   const expireTimer = setTimeout(() => {
     pendingLineSaySessions.delete(chatId);
+    if (lineRichMenu.hasDynamicMenu(chatId)) {
+      lineRichMenu.restoreDefaultRichMenu(chatId).catch(() => {});
+    }
   }, 60000);
 
   pendingLineSaySessions.set(chatId, {
@@ -453,6 +531,7 @@ module.exports = {
   name: "TTS Broadcast",
   description: "Mac 本地與 Google Cast Bitmask 分區語音廣播",
   broadcastText,
+  clearPendingLineSay,
   /**
    * 供主訊息路由在非指令文字訊息時檢查是否處於 LINE /say 等待輸入狀態
    */
@@ -464,13 +543,16 @@ module.exports = {
 
     const trimmed = msg.text.trim();
     if (!trimmed || trimmed.startsWith("/")) {
-      clearTimeout(session.timer);
-      pendingLineSaySessions.delete(chatId);
+      if (!/^\/say0$/i.test(trimmed)) {
+        clearPendingLineSay(chatId);
+      }
       return false;
     }
 
-    clearTimeout(session.timer);
-    pendingLineSaySessions.delete(chatId);
+    clearPendingLineSay(chatId);
+    if (lineRichMenu.hasDynamicMenu(chatId)) {
+      lineRichMenu.restoreDefaultRichMenu(chatId).catch(() => {});
+    }
     broadcastText(bot, msg, trimmed, session.mask);
     return true;
   },
@@ -486,14 +568,13 @@ module.exports = {
           match[2] !== undefined ? parseInt(match[2], 10) : null;
         const textToSay = match[3] ? match[3].trim() : null;
 
-        // 輸入 /say0 顯示 Bitmask 編號速查表 (LINE 模式自動開啟鍵盤)
+        // 輸入 /say0 顯示 Bitmask 編號速查表
         if (maskParam === 0) {
           return bot.safeSendMessage(
             chatId,
             buildBitmaskHelpText(lineMode),
             lineMode
               ? {
-                  inputOption: "openKeyboard",
                   quickReply: buildLineQuickReplyItems(),
                 }
               : { parse_mode: "Markdown" },
@@ -501,11 +582,10 @@ module.exports = {
         }
 
         if (textToSay) {
-          // 清除可能殘留的等待狀態
-          const prev = pendingLineSaySessions.get(chatId);
-          if (prev) {
-            clearTimeout(prev.timer);
-            pendingLineSaySessions.delete(chatId);
+          // 清除可能殘留的等待狀態並還原預設選單
+          clearPendingLineSay(chatId);
+          if (lineMode && lineRichMenu.hasDynamicMenu(chatId)) {
+            lineRichMenu.restoreDefaultRichMenu(chatId).catch(() => {});
           }
           broadcastText(bot, msg, textToSay, maskParam);
         } else if (lineMode) {
