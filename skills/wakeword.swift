@@ -18,28 +18,19 @@ let rmsThreshold = max(0.0, Float(env["WAKEWORD_RMS_THRESHOLD"] ?? "") ?? 0.0)
 let restartIntervalSec = max(10.0, Double(env["WAKEWORD_RESTART_INTERVAL_SEC"] ?? "") ?? 45.0)
 let errorRetryDelaySec = max(0.05, (Double(env["WAKEWORD_ERROR_RETRY_MS"] ?? "") ?? 250.0) / 1000.0)
 let recognizerLocale = (env["WAKEWORD_LOCALE"] ?? "en-US").trimmingCharacters(in: .whitespacesAndNewlines)
+let requireAI = (env["WAKEWORD_REQUIRE_AI"] ?? "true")
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+    .lowercased() != "false"
 
-let defaultVariants = [
-    wakePhrase,
-    "lucky ai",
-    "lucky a i",
-    "lucky a.i.",
-    "lucky eye",
-    "lucky i",
-    "lucky hi",
-    "lucky ay",
-    "lucky hey",
-    "locky ai",
+let luckyVariants = [
+    "lucky",
     "locky",
-    "loki ai",
     "loki",
-    "looky ai",
     "looky",
     "laki",
     "la ki",
     "la key",
     "luckily",
-    "lucky",
     "樂奇",
     "拉奇",
     "六奇",
@@ -48,11 +39,28 @@ let defaultVariants = [
     "樂其",
     "拉其",
     "六其",
-    "lucky愛",
-    "lucky哀",
-    "lucky唉",
-    "lucky矮",
     "阿奇"
+]
+
+let aiVariants = [
+    "a.i.",
+    "a.i",
+    "a i",
+    "ai",
+    "eye",
+    "ay",
+    "ei",
+    "hi",
+    "hey",
+    "i",
+    "愛",
+    "哀",
+    "矮",
+    "唉",
+    "阿",
+    "哎",
+    "挨",
+    "艾"
 ]
 
 let extraVariants = (env["WAKEWORD_EXTRA_VARIANTS"] ?? "")
@@ -60,24 +68,72 @@ let extraVariants = (env["WAKEWORD_EXTRA_VARIANTS"] ?? "")
     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
     .filter { !$0.isEmpty }
 
-let triggerVariants = Array(Set(defaultVariants + extraVariants)).filter { !$0.isEmpty }
+// 強制 Apple SFSpeechRecognizer 優先辨識 Lucky AI 4 個音節與常用粵語音譯
+let contextualHints: [String] = {
+    var seen = Set<String>()
+    let base = ["Lucky AI", "Lucky", "AI", "拉奇", "樂奇", wakePhrase] + extraVariants
+    return base.filter { item in
+        let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        return seen.insert(trimmed.lowercased()).inserted
+    }
+}()
 
-func normalizeTranscript(_ text: String) -> String {
-    let lowered = text.lowercased()
-    let cleaned = lowered.replacingOccurrences(of: "[^\\p{L}\\p{N}\\s]", with: " ", options: .regularExpression)
-    return cleaned.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-        .trimmingCharacters(in: .whitespacesAndNewlines)
+func isASCIIWord(_ text: String) -> Bool {
+    return text.range(of: "^[a-z0-9\\s\\.]+$", options: .regularExpression) != nil
 }
 
-func matchesWakeVariant(_ transcript: String) -> Bool {
-    let normalized = normalizeTranscript(transcript)
-    for variant in triggerVariants {
-        let normVariant = normalizeTranscript(variant)
-        if !normVariant.isEmpty && (transcript.contains(variant) || normalized.contains(normVariant)) {
-            return true
+func buildPartPattern(_ part: String, boundaryStart: Bool, boundaryEnd: Bool) -> String {
+    let escaped = NSRegularExpression.escapedPattern(for: part)
+    let prefix = (boundaryStart && isASCIIWord(part)) ? "(?<![a-z0-9])" : ""
+    let suffix = (boundaryEnd && isASCIIWord(part)) ? "(?![a-z0-9])" : ""
+    return "\(prefix)\(escaped)\(suffix)"
+}
+
+let wakeRegexes: [NSRegularExpression] = {
+    var patterns: [String] = []
+    let luckyGroup = luckyVariants
+        .sorted { $0.count > $1.count }
+        .map { buildPartPattern($0, boundaryStart: true, boundaryEnd: false) }
+        .joined(separator: "|")
+    let aiGroup = aiVariants
+        .sorted { $0.count > $1.count }
+        .map { buildPartPattern($0, boundaryStart: false, boundaryEnd: true) }
+        .joined(separator: "|")
+
+    // 允許 Lucky 與 AI 之間有空格、標點或連讀
+    patterns.append("(?:\(luckyGroup))[\\s\\p{P}]*(?:\(aiGroup))")
+
+    if !requireAI {
+        let luckyOnlyGroup = luckyVariants
+            .sorted { $0.count > $1.count }
+            .map { buildPartPattern($0, boundaryStart: true, boundaryEnd: true) }
+            .joined(separator: "|")
+        patterns.append("(?:\(luckyOnlyGroup))")
+    }
+
+    var customPhrases = extraVariants
+    if wakePhrase != "lucky ai" && !wakePhrase.isEmpty {
+        customPhrases.append(wakePhrase)
+    }
+    for custom in customPhrases.sorted(by: { $0.count > $1.count }) {
+        patterns.append(buildPartPattern(custom, boundaryStart: true, boundaryEnd: true))
+    }
+
+    return patterns.compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+}()
+
+func extractWakeCommand(_ transcript: String) -> (matched: Bool, command: String) {
+    let nsRange = NSRange(transcript.startIndex..., in: transcript)
+    for regex in wakeRegexes {
+        if let match = regex.firstMatch(in: transcript, options: [], range: nsRange),
+           let swiftRange = Range(match.range, in: transcript) {
+            let after = String(transcript[swiftRange.upperBound...])
+            let trimmed = after.replacingOccurrences(of: "^[\\s\\p{P}]+", with: "", options: .regularExpression)
+            return (true, trimmed)
         }
     }
-    return false
+    return (false, "")
 }
 
 // 取得目前 macOS 預設輸入裝置名稱
@@ -150,7 +206,7 @@ func startListeningCycle() {
     let request = SFSpeechAudioBufferRecognitionRequest()
     // 強制即時回報部分辨識結果，邊講邊比對喚醒詞
     request.shouldReportPartialResults = true
-    request.contextualStrings = triggerVariants
+    request.contextualStrings = contextualHints
     if #available(macOS 10.15, *) {
         request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
     }
@@ -160,12 +216,18 @@ func startListeningCycle() {
         if isDetected { return }
 
         if let result = result {
-            let transcript = result.bestTranscription.formattedString.lowercased()
-            print("HEARD:\(transcript)")
+            let rawTranscript = result.bestTranscription.formattedString
+            let stage = result.isFinal ? "FINAL" : "PARTIAL"
+            print("HEARD_STAGE:\(stage)")
+            print("HEARD:\(rawTranscript)")
 
-            if matchesWakeVariant(transcript) {
+            let wakeMatch = extractWakeCommand(rawTranscript)
+            if wakeMatch.matched {
                 isDetected = true
-                print("WAKE_DETECTED:\(transcript)")
+                if !wakeMatch.command.isEmpty {
+                    print("WAKE_COMMAND:\(wakeMatch.command)")
+                }
+                print("WAKE_DETECTED:\(rawTranscript)")
                 stopEngineAndExit(code: 0)
                 return
             }

@@ -13,27 +13,18 @@ let globalBotRef = null;
 let lastHeardSnippet = "(尚未收到聲音)";
 let activeMicDevice = "偵測中...";
 let latestMicPeak = "0.0000";
+let lastHeardStage = "PARTIAL";
+let pendingWakeCommand = "";
 
-const DEFAULT_WAKE_VARIANTS = [
-  "lucky ai",
-  "lucky a i",
-  "lucky a.i.",
-  "lucky eye",
-  "lucky i",
-  "lucky hi",
-  "lucky ay",
-  "lucky hey",
-  "locky ai",
+const LUCKY_VARIANTS = [
+  "lucky",
   "locky",
-  "loki ai",
   "loki",
-  "looky ai",
   "looky",
   "laki",
   "la ki",
   "la key",
   "luckily",
-  "lucky",
   "樂奇",
   "拉奇",
   "六奇",
@@ -42,39 +33,109 @@ const DEFAULT_WAKE_VARIANTS = [
   "樂其",
   "拉其",
   "六其",
-  "lucky愛",
-  "lucky哀",
-  "lucky唉",
-  "lucky矮",
   "阿奇",
 ];
 
-function getWakeVariants(phrase) {
+const AI_VARIANTS = [
+  "a.i.",
+  "a.i",
+  "a i",
+  "ai",
+  "eye",
+  "ay",
+  "ei",
+  "hi",
+  "hey",
+  "i",
+  "愛",
+  "哀",
+  "矮",
+  "唉",
+  "阿",
+  "哎",
+  "挨",
+  "艾",
+];
+
+function isRequireAIEnabled() {
+  return (
+    (process.env.WAKEWORD_REQUIRE_AI || "true").trim().toLowerCase() !== "false"
+  );
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isASCIIWord(str) {
+  return /^[a-z0-9\s.]+$/i.test(str);
+}
+
+function buildPartPattern(part, boundaryStart, boundaryEnd) {
+  const escaped = escapeRegExp(part);
+  const prefix = boundaryStart && isASCIIWord(part) ? "(?<![a-z0-9])" : "";
+  const suffix = boundaryEnd && isASCIIWord(part) ? "(?![a-z0-9])" : "";
+  return `${prefix}${escaped}${suffix}`;
+}
+
+function buildWakeRegexes(phrase = "lucky ai") {
+  const requireAI = isRequireAIEnabled();
   const extra = (process.env.WAKEWORD_EXTRA_VARIANTS || "")
     .split(",")
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
-  return Array.from(
-    new Set([phrase.toLowerCase(), ...DEFAULT_WAKE_VARIANTS, ...extra]),
-  ).filter(Boolean);
+
+  const luckyGroup = [...LUCKY_VARIANTS]
+    .sort((a, b) => b.length - a.length)
+    .map((p) => buildPartPattern(p, true, false))
+    .join("|");
+  const aiGroup = [...AI_VARIANTS]
+    .sort((a, b) => b.length - a.length)
+    .map((p) => buildPartPattern(p, false, true))
+    .join("|");
+
+  const regexes = [
+    new RegExp(`(?:${luckyGroup})[\\s\\p{P}]*(?:${aiGroup})`, "iu"),
+  ];
+
+  if (!requireAI) {
+    const luckyOnlyGroup = [...LUCKY_VARIANTS]
+      .sort((a, b) => b.length - a.length)
+      .map((p) => buildPartPattern(p, true, true))
+      .join("|");
+    regexes.push(new RegExp(`(?:${luckyOnlyGroup})`, "iu"));
+  }
+
+  const customList = [...extra];
+  const normPhrase = String(phrase || "").trim().toLowerCase();
+  if (normPhrase && normPhrase !== "lucky ai") {
+    customList.push(normPhrase);
+  }
+  for (const custom of customList.sort((a, b) => b.length - a.length)) {
+    regexes.push(new RegExp(buildPartPattern(custom, true, true), "iu"));
+  }
+
+  return regexes;
 }
 
-function normalizeWakeText(text) {
-  return String(text || "")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s]/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+function extractWakeCommand(text, phrase = "lucky ai") {
+  const raw = String(text || "");
+  if (!raw.trim()) return { matched: false, command: "" };
+
+  const regexes = buildWakeRegexes(phrase);
+  for (const regex of regexes) {
+    const match = regex.exec(raw);
+    if (match) {
+      const after = raw.slice(match.index + match[0].length);
+      const command = after.replace(/^[\s\p{P}]+/u, "").trim();
+      return { matched: true, command };
+    }
+  }
+  return { matched: false, command: "" };
 }
 
 function matchesWakeWord(text, phrase) {
-  const raw = String(text || "").toLowerCase();
-  const normalized = normalizeWakeText(raw);
-  const variants = getWakeVariants(phrase);
-  return variants.some((v) => {
-    const nv = normalizeWakeText(v);
-    return nv && (raw.includes(v) || normalized.includes(nv));
-  });
+  return extractWakeCommand(text, phrase).matched;
 }
 
 function getSwiftExecutable(binName, swiftName) {
@@ -164,16 +225,22 @@ function startWakeWordViaTerminalFallback(phrase, execInfo) {
           lastHeardSnippet = line.replace("HEARD:", "").trim();
       }
 
-      const detectedByJs =
-        !content.includes("WAKE_DETECTED") &&
-        lastHeardSnippet !== "(尚未收到聲音)" &&
-        matchesWakeWord(lastHeardSnippet, phrase);
+      const wakeMatch =
+        lastHeardSnippet !== "(尚未收到聲音)"
+          ? extractWakeCommand(lastHeardSnippet, phrase)
+          : { matched: false, command: "" };
+      const detectedByJs = !content.includes("WAKE_DETECTED") && wakeMatch.matched;
 
       if (content.includes("WAKE_DETECTED") || detectedByJs) {
         clearInterval(pollTimer);
         try {
           fs.unlinkSync(signalFile);
         } catch (e) {}
+
+        const cmdLine = lines.find((l) => l.startsWith("WAKE_COMMAND:"));
+        const extractedCmd = cmdLine
+          ? cmdLine.replace("WAKE_COMMAND:", "").trim()
+          : wakeMatch.command;
 
         const cooldownMs = parseInt(
           process.env.WAKEWORD_COOLDOWN_MS || "5000",
@@ -187,7 +254,7 @@ function startWakeWordViaTerminalFallback(phrase, execInfo) {
             `⚡ [Terminal模式] 偵測到喚醒詞！識別內容: ${lastHeardSnippet}`,
           );
           stopWakeWordListener();
-          handleWakeWordTriggered();
+          handleWakeWordTriggered(extractedCmd);
         }
       }
     }
@@ -233,10 +300,18 @@ function startWakeWordListener() {
           "WakeWordSkill",
           `🟢 已進入全天候「${phrase}」語音待命狀態`,
         );
+      } else if (line.startsWith("HEARD_STAGE:")) {
+        lastHeardStage = line.replace("HEARD_STAGE:", "").trim() || "PARTIAL";
+      } else if (line.startsWith("WAKE_COMMAND:")) {
+        pendingWakeCommand = line.replace("WAKE_COMMAND:", "").trim();
       } else if (line.startsWith("HEARD:")) {
         lastHeardSnippet = line.replace("HEARD:", "").trim();
-        logger.info("WakeWordSkill", `🗣️ 實時聽寫: "${lastHeardSnippet}"`);
-        if (matchesWakeWord(lastHeardSnippet, phrase)) {
+        logger.info(
+          "WakeWordSkill",
+          `🗣️ 實時聽寫 [${lastHeardStage}]: "${lastHeardSnippet}"`,
+        );
+        const wakeMatch = extractWakeCommand(lastHeardSnippet, phrase);
+        if (wakeMatch.matched) {
           const cooldownMs = parseInt(
             process.env.WAKEWORD_COOLDOWN_MS || "5000",
             10,
@@ -248,8 +323,9 @@ function startWakeWordListener() {
               "WakeWordSkill",
               `⚡ [JS即時容錯] 偵測到喚醒詞呼叫！識別內容: "${lastHeardSnippet}"`,
             );
+            pendingWakeCommand = "";
             stopWakeWordListener();
-            handleWakeWordTriggered();
+            handleWakeWordTriggered(wakeMatch.command);
             return;
           }
         }
@@ -262,9 +338,14 @@ function startWakeWordListener() {
         if (now - lastTriggerTime < cooldownMs) return;
         lastTriggerTime = now;
 
+        const rawWakeText = line.replace(/^.*WAKE_DETECTED:/, "").trim();
+        const wakeCmd =
+          pendingWakeCommand || extractWakeCommand(rawWakeText, phrase).command;
+        pendingWakeCommand = "";
+
         logger.info("WakeWordSkill", `⚡ 偵測到喚醒詞呼叫！原始辨識: ${line}`);
         stopWakeWordListener();
-        handleWakeWordTriggered();
+        handleWakeWordTriggered(wakeCmd);
         return;
       }
     }
@@ -298,9 +379,14 @@ function startWakeWordListener() {
 /**
  * 聽到「Lucky AI」後：播放 icq-uh-oh.mp3 提示音 -> 智能人聲偵測錄音 -> 轉發錄音檔與 Ollama 分析
  */
-function handleWakeWordTriggered() {
+function handleWakeWordTriggered(initialCommand = "") {
   if (!globalBotRef) return;
   isCapturingCommand = true;
+
+  const trimmedCmd = String(initialCommand || "").trim();
+  if (trimmedCmd) {
+    logger.info("WakeWordSkill", `🎯 擷取喚醒詞後指令: "${trimmedCmd}"`);
+  }
 
   const allowedIds = getAllowedTelegramIds();
   if (allowedIds.length === 0) {
@@ -396,11 +482,26 @@ function handleWakeWordTriggered() {
               : `${maxSeconds} 秒`;
 
             if (!stats.hasSpeech && stats.reason === "NO_SPEECH") {
-              logger.info(
-                "WakeWordSkill",
-                `喚醒後 ${noSpeechTimeout} 秒未偵測到說話，判定為環境誤觸發，已自動恢復監聽。`,
-              );
               fs.unlinkSync(tmpFilePath);
+              if (trimmedCmd) {
+                logger.info(
+                  "WakeWordSkill",
+                  `喚醒後無額外錄音，改為直接發送喚醒詞附帶指令: "${trimmedCmd}"`,
+                );
+                for (const targetId of allowedIds) {
+                  await globalBotRef
+                    .safeSendMessage(
+                      targetId,
+                      `🎙️ 【現場語音喚醒：${phrase}】\n🗣️ 識別到即時指令：「${trimmedCmd}」`,
+                    )
+                    .catch(() => {});
+                }
+              } else {
+                logger.info(
+                  "WakeWordSkill",
+                  `喚醒後 ${noSpeechTimeout} 秒未偵測到說話，判定為環境誤觸發，已自動恢復監聽。`,
+                );
+              }
             } else if (fileStats.size < 2048) {
               logger.warn("WakeWordSkill", "錄音體積過小，略過處理");
               fs.unlinkSync(tmpFilePath);
@@ -424,7 +525,9 @@ function handleWakeWordTriggered() {
                 userId: "VoiceWakeWord",
                 displayName: `呼叫「${phrase}」`,
               };
-              const contextPrompt = `現場家人剛剛呼叫了喚醒詞「${phrase}」並說出以下內容，請總結他們的說話內容、意圖或需要協助的事項`;
+              const contextPrompt = trimmedCmd
+                ? `現場家人剛剛呼叫了喚醒詞「${phrase}」，緊接識別到的文字指令為：「${trimmedCmd}」。請結合以下後續錄音內容，總結他們的說話內容、意圖或需要協助的事項`
+                : `現場家人剛剛呼叫了喚醒詞「${phrase}」並說出以下內容，請總結他們的說話內容、意圖或需要協助的事項`;
 
               recordSkill.enqueueAiTask(
                 globalBotRef,
@@ -495,6 +598,7 @@ module.exports = {
           chatId,
           `👂 *語音喚醒監聽狀態*\n` +
             `• 喚醒詞：\`${phrase}\`\n` +
+            `• AI 音節要求：${isRequireAIEnabled() ? "嚴格雙段 (Lucky + AI 諧音)" : "寬鬆單段 (僅需 Lucky/拉奇)"}\n` +
             `• 狀態：${statusStr}\n` +
             `• 使用咪高風：\`${activeMicDevice}\`\n` +
             `• 即時音量峰值：\`${latestMicPeak}\` (講嘢時應大於 0.02)\n` +
