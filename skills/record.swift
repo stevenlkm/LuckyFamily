@@ -41,11 +41,13 @@ do {
     exit(1)
 }
 
+let env = ProcessInfo.processInfo.environment
 let startTime = Date()
 var lastSpeechTime = Date()
 var hasDetectedSpeech = false
 var isStopping = false
-let speechThreshold: Float = 0.015 // 人聲 RMS 能量門檻 (過濾環境冷氣底噪)
+// 人聲 RMS 能量門檻 (預設調低至 0.008 提升遠距收音靈敏度，可透過 VAD_SPEECH_THRESHOLD 微調)
+let speechThreshold: Float = max(0.001, Float(env["VAD_SPEECH_THRESHOLD"] ?? "") ?? 0.008)
 
 func finishRecording(reason: String) {
     if isStopping { return }
@@ -60,7 +62,7 @@ func finishRecording(reason: String) {
     exit(0)
 }
 
-inputNode.installTap(onBus: 0, bufferSize: 2048, format: recordingFormat) { buffer, _ in
+inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { buffer, _ in
     if isStopping { return }
 
     do {

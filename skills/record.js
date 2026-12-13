@@ -1,4 +1,4 @@
-const { execFile } = require("child_process");
+const { execFile, execFileSync } = require("child_process");
 const { Worker } = require("worker_threads");
 const fs = require("fs");
 const path = require("path");
@@ -14,6 +14,26 @@ const aiQueue = [];
 function getRecordExecutable() {
   const binPath = path.join(__dirname, "record_bin");
   const swiftPath = path.join(__dirname, "record.swift");
+
+  if (fs.existsSync(swiftPath)) {
+    const needCompile =
+      !fs.existsSync(binPath) ||
+      fs.statSync(swiftPath).mtimeMs > fs.statSync(binPath).mtimeMs;
+    if (needCompile) {
+      try {
+        logger.info("RecordSkill", "🔨 正在自動編譯 record.swift -> record_bin...");
+        execFileSync("swiftc", [swiftPath, "-o", binPath], {
+          stdio: "pipe",
+          timeout: 45000,
+        });
+      } catch (err) {
+        logger.warn(
+          "RecordSkill",
+          `自動編譯 record.swift 失敗，改用現有執行檔或 swift 直譯: ${err.message}`,
+        );
+      }
+    }
+  }
 
   if (fs.existsSync(binPath)) {
     return { cmd: binPath, args: [] };
@@ -149,7 +169,7 @@ function executeRecord(bot, msg, maxSeconds, contextPrompt, senderMeta = null) {
   const execInfo = getRecordExecutable();
 
   const silenceStop = process.env.VAD_SILENCE_SECONDS || "2.5";
-  const noSpeechTimeout = "8.0";
+  const noSpeechTimeout = process.env.VAD_NO_SPEECH_TIMEOUT || "8.0";
   const spawnArgs = [
     ...execInfo.args,
     tmpFilePath,

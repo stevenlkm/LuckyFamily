@@ -1,4 +1,4 @@
-const { spawn, execFile, exec } = require("child_process");
+const { spawn, execFile, execFileSync, exec } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
@@ -14,9 +14,92 @@ let lastHeardSnippet = "(尚未收到聲音)";
 let activeMicDevice = "偵測中...";
 let latestMicPeak = "0.0000";
 
-function getWakeWordExecutable() {
-  const binPath = path.join(__dirname, "wakeword_bin");
-  const swiftPath = path.join(__dirname, "wakeword.swift");
+const DEFAULT_WAKE_VARIANTS = [
+  "lucky ai",
+  "lucky a i",
+  "lucky a.i.",
+  "lucky eye",
+  "lucky i",
+  "lucky hi",
+  "lucky ay",
+  "lucky hey",
+  "locky ai",
+  "locky",
+  "loki ai",
+  "loki",
+  "looky ai",
+  "looky",
+  "laki",
+  "la ki",
+  "la key",
+  "luckily",
+  "lucky",
+  "樂奇",
+  "拉奇",
+  "六奇",
+  "勒奇",
+  "落奇",
+  "樂其",
+  "拉其",
+  "六其",
+  "lucky愛",
+  "lucky哀",
+  "lucky唉",
+  "lucky矮",
+  "阿奇",
+];
+
+function getWakeVariants(phrase) {
+  const extra = (process.env.WAKEWORD_EXTRA_VARIANTS || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return Array.from(
+    new Set([phrase.toLowerCase(), ...DEFAULT_WAKE_VARIANTS, ...extra]),
+  ).filter(Boolean);
+}
+
+function normalizeWakeText(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function matchesWakeWord(text, phrase) {
+  const raw = String(text || "").toLowerCase();
+  const normalized = normalizeWakeText(raw);
+  const variants = getWakeVariants(phrase);
+  return variants.some((v) => {
+    const nv = normalizeWakeText(v);
+    return nv && (raw.includes(v) || normalized.includes(nv));
+  });
+}
+
+function getSwiftExecutable(binName, swiftName) {
+  const binPath = path.join(__dirname, binName);
+  const swiftPath = path.join(__dirname, swiftName);
+
+  if (fs.existsSync(swiftPath)) {
+    const needCompile =
+      !fs.existsSync(binPath) ||
+      fs.statSync(swiftPath).mtimeMs > fs.statSync(binPath).mtimeMs;
+    if (needCompile) {
+      try {
+        logger.info("WakeWordSkill", `🔨 正在自動編譯 ${swiftName} -> ${binName}...`);
+        execFileSync("swiftc", [swiftPath, "-o", binPath], {
+          stdio: "pipe",
+          timeout: 45000,
+        });
+      } catch (err) {
+        logger.warn(
+          "WakeWordSkill",
+          `自動編譯 ${swiftName} 失敗，改用現有執行檔或 swift 直譯: ${err.message}`,
+        );
+      }
+    }
+  }
 
   if (fs.existsSync(binPath)) {
     return { cmd: binPath, args: [] };
@@ -24,14 +107,12 @@ function getWakeWordExecutable() {
   return { cmd: "swift", args: [swiftPath] };
 }
 
-function getRecordExecutable() {
-  const binPath = path.join(__dirname, "record_bin");
-  const swiftPath = path.join(__dirname, "record.swift");
+function getWakeWordExecutable() {
+  return getSwiftExecutable("wakeword_bin", "wakeword.swift");
+}
 
-  if (fs.existsSync(binPath)) {
-    return { cmd: binPath, args: [] };
-  }
-  return { cmd: "swift", args: [swiftPath] };
+function getRecordExecutable() {
+  return getSwiftExecutable("record_bin", "record.swift");
 }
 
 function getAllowedTelegramIds() {
@@ -83,14 +164,23 @@ function startWakeWordViaTerminalFallback(phrase, execInfo) {
           lastHeardSnippet = line.replace("HEARD:", "").trim();
       }
 
-      if (content.includes("WAKE_DETECTED")) {
+      const detectedByJs =
+        !content.includes("WAKE_DETECTED") &&
+        lastHeardSnippet !== "(尚未收到聲音)" &&
+        matchesWakeWord(lastHeardSnippet, phrase);
+
+      if (content.includes("WAKE_DETECTED") || detectedByJs) {
         clearInterval(pollTimer);
         try {
           fs.unlinkSync(signalFile);
         } catch (e) {}
 
+        const cooldownMs = parseInt(
+          process.env.WAKEWORD_COOLDOWN_MS || "5000",
+          10,
+        );
         const now = Date.now();
-        if (now - lastTriggerTime >= 10000) {
+        if (now - lastTriggerTime >= cooldownMs) {
           lastTriggerTime = now;
           logger.info(
             "WakeWordSkill",
@@ -146,9 +236,30 @@ function startWakeWordListener() {
       } else if (line.startsWith("HEARD:")) {
         lastHeardSnippet = line.replace("HEARD:", "").trim();
         logger.info("WakeWordSkill", `🗣️ 實時聽寫: "${lastHeardSnippet}"`);
+        if (matchesWakeWord(lastHeardSnippet, phrase)) {
+          const cooldownMs = parseInt(
+            process.env.WAKEWORD_COOLDOWN_MS || "5000",
+            10,
+          );
+          const now = Date.now();
+          if (now - lastTriggerTime >= cooldownMs) {
+            lastTriggerTime = now;
+            logger.info(
+              "WakeWordSkill",
+              `⚡ [JS即時容錯] 偵測到喚醒詞呼叫！識別內容: "${lastHeardSnippet}"`,
+            );
+            stopWakeWordListener();
+            handleWakeWordTriggered();
+            return;
+          }
+        }
       } else if (line.includes("WAKE_DETECTED")) {
+        const cooldownMs = parseInt(
+          process.env.WAKEWORD_COOLDOWN_MS || "5000",
+          10,
+        );
         const now = Date.now();
-        if (now - lastTriggerTime < 10000) return;
+        if (now - lastTriggerTime < cooldownMs) return;
         lastTriggerTime = now;
 
         logger.info("WakeWordSkill", `⚡ 偵測到喚醒詞呼叫！原始辨識: ${line}`);
@@ -210,7 +321,15 @@ function handleWakeWordTriggered() {
     10,
   );
   const silenceStop = process.env.VAD_SILENCE_SECONDS || "2.2";
-  const noSpeechTimeout = "6.0";
+  const noSpeechTimeout = process.env.VAD_NO_SPEECH_TIMEOUT || "6.0";
+  const postWakeDelayMs = parseInt(
+    process.env.WAKEWORD_POST_WAKE_DELAY_MS || "250",
+    10,
+  );
+  const resumeDelayMs = parseInt(
+    process.env.WAKEWORD_RESUME_DELAY_MS || "500",
+    10,
+  );
   const phrase = (process.env.WAKEWORD_PHRASE || "Lucky AI").trim();
 
   // 優先播放經典 ICQ "Uh-oh!" 提示音，若不存在則降級為 chime.mp3 或語音提示
@@ -318,11 +437,11 @@ function handleWakeWordTriggered() {
           }
         } finally {
           isCapturingCommand = false;
-          setTimeout(startWakeWordListener, 1200);
+          setTimeout(startWakeWordListener, resumeDelayMs);
         }
       },
     );
-  }, 1200);
+  }, postWakeDelayMs);
 }
 
 module.exports = {
