@@ -175,31 +175,63 @@ guard authStatus == .authorized else {
     exit(1)
 }
 
-guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: recognizerLocale)), recognizer.isAvailable else {
-    fputs("ERROR: On-device SFSpeechRecognizer (\(recognizerLocale)) is not available on this Mac\n", stderr)
-    exit(1)
-}
-
-let audioEngine = AVAudioEngine()
+var recognizer: SFSpeechRecognizer?
+var audioEngine: AVAudioEngine?
 var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
 var recognitionTask: SFSpeechRecognitionTask?
 var restartTimer: Timer?
+var watchdogTimer: Timer?
 var isDetected = false
+var isRestartScheduled = false
+var hasStartedOnce = false
+var lastReportedMicName = ""
 var currentPeak: Float = 0.0
 var lastPeakPrintTime = Date()
+var lastAudioBufferTime = Date()
+
+func teardownAudioPipeline() {
+    recognitionRequest?.endAudio()
+    recognitionTask?.cancel()
+    recognitionTask = nil
+    recognitionRequest = nil
+
+    if let engine = audioEngine {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        engine.reset()
+        audioEngine = nil
+    }
+    recognizer = nil
+}
 
 func stopEngineAndExit(code: Int32) {
     restartTimer?.invalidate()
-    audioEngine.stop()
-    audioEngine.inputNode.removeTap(onBus: 0)
-    recognitionRequest?.endAudio()
-    recognitionTask?.cancel()
+    restartTimer = nil
+    watchdogTimer?.invalidate()
+    watchdogTimer = nil
+    teardownAudioPipeline()
     exit(code)
+}
+
+func schedulePipelineRebuild(delaySec: Double, reason: String) {
+    if isDetected || isRestartScheduled { return }
+    isRestartScheduled = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + delaySec) {
+        isRestartScheduled = false
+        if !isDetected {
+            rebuildAndStartPipeline(reason: reason)
+        }
+    }
 }
 
 func startListeningCycle() {
     if isDetected { return }
+    guard let activeRecognizer = recognizer, activeRecognizer.isAvailable else {
+        schedulePipelineRebuild(delaySec: errorRetryDelaySec, reason: "RECOGNIZER_UNAVAILABLE")
+        return
+    }
 
+    recognitionRequest?.endAudio()
     recognitionTask?.cancel()
     recognitionTask = nil
 
@@ -208,11 +240,11 @@ func startListeningCycle() {
     request.shouldReportPartialResults = true
     request.contextualStrings = contextualHints
     if #available(macOS 10.15, *) {
-        request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        request.requiresOnDeviceRecognition = activeRecognizer.supportsOnDeviceRecognition
     }
     recognitionRequest = request
 
-    recognitionTask = recognizer.recognitionTask(with: request) { result, error in
+    recognitionTask = activeRecognizer.recognitionTask(with: request) { result, error in
         if isDetected { return }
 
         if let result = result {
@@ -234,80 +266,123 @@ func startListeningCycle() {
         }
 
         if error != nil && !isDetected {
-            DispatchQueue.main.asyncAfter(deadline: .now() + errorRetryDelaySec) {
-                if !isDetected {
-                    recognitionRequest?.endAudio()
-                    startListeningCycle()
+            schedulePipelineRebuild(delaySec: errorRetryDelaySec, reason: "RECOGNITION_ERROR")
+        }
+    }
+}
+
+func rebuildAndStartPipeline(reason: String) {
+    if isDetected { return }
+    isRestartScheduled = false
+
+    teardownAudioPipeline()
+
+    guard let newRecognizer = SFSpeechRecognizer(locale: Locale(identifier: recognizerLocale)),
+          newRecognizer.isAvailable else {
+        if !hasStartedOnce {
+            fputs("ERROR: On-device SFSpeechRecognizer (\(recognizerLocale)) is not available on this Mac\n", stderr)
+            exit(1)
+        }
+        schedulePipelineRebuild(delaySec: errorRetryDelaySec, reason: "RECOGNIZER_RETRY")
+        return
+    }
+    recognizer = newRecognizer
+
+    let micName = getDefaultInputDeviceName()
+    let engine = AVAudioEngine()
+    let inputNode = engine.inputNode
+    let recordingFormat = inputNode.outputFormat(forBus: 0)
+
+    guard recordingFormat.sampleRate > 0 else {
+        if !hasStartedOnce {
+            fputs("ERROR: No valid microphone input device detected (\(micName))\n", stderr)
+            exit(1)
+        }
+        schedulePipelineRebuild(delaySec: errorRetryDelaySec, reason: "MIC_FORMAT_RETRY")
+        return
+    }
+
+    inputNode.installTap(onBus: 0, bufferSize: micBufferSize, format: recordingFormat) { buffer, _ in
+        lastAudioBufferTime = Date()
+
+        // 計算即時音量峰值與 RMS，並依 WAKEWORD_INPUT_GAIN 進行安全增益放大
+        var maxVal: Float = 0.0
+        var sumSquares: Float = 0.0
+        let frameLength = Int(buffer.frameLength)
+        let channelCount = Int(buffer.format.channelCount)
+
+        if let floatData = buffer.floatChannelData, frameLength > 0 {
+            for ch in 0..<channelCount {
+                let samples = floatData[ch]
+                for i in 0..<frameLength {
+                    var sample = samples[i]
+                    if inputGain != 1.0 {
+                        sample = max(-1.0, min(1.0, sample * inputGain))
+                        samples[i] = sample
+                    }
+                    if ch == 0 {
+                        let absVal = abs(sample)
+                        if absVal > maxVal { maxVal = absVal }
+                        sumSquares += sample * sample
+                    }
                 }
             }
         }
-    }
-}
 
-let micName = getDefaultInputDeviceName()
-let inputNode = audioEngine.inputNode
-let recordingFormat = inputNode.outputFormat(forBus: 0)
+        let rms = frameLength > 0 ? sqrt(sumSquares / Float(frameLength)) : 0.0
+        if rmsThreshold <= 0.0 || rms >= rmsThreshold {
+            recognitionRequest?.append(buffer)
+        }
+        if maxVal > currentPeak { currentPeak = maxVal }
 
-guard recordingFormat.sampleRate > 0 else {
-    fputs("ERROR: No valid microphone input device detected (\(micName))\n", stderr)
-    exit(1)
-}
-
-inputNode.installTap(onBus: 0, bufferSize: micBufferSize, format: recordingFormat) { buffer, _ in
-    // 計算即時音量峰值與 RMS，並依 WAKEWORD_INPUT_GAIN 進行安全增益放大
-    var maxVal: Float = 0.0
-    var sumSquares: Float = 0.0
-    let frameLength = Int(buffer.frameLength)
-    let channelCount = Int(buffer.format.channelCount)
-
-    if let floatData = buffer.floatChannelData, frameLength > 0 {
-        for ch in 0..<channelCount {
-            let samples = floatData[ch]
-            for i in 0..<frameLength {
-                var sample = samples[i]
-                if inputGain != 1.0 {
-                    sample = max(-1.0, min(1.0, sample * inputGain))
-                    samples[i] = sample
-                }
-                if ch == 0 {
-                    let absVal = abs(sample)
-                    if absVal > maxVal { maxVal = absVal }
-                    sumSquares += sample * sample
-                }
-            }
+        let now = Date()
+        if now.timeIntervalSince(lastPeakPrintTime) >= 2.0 {
+            print(String(format: "PEAK:%.4f", currentPeak))
+            currentPeak = 0.0
+            lastPeakPrintTime = now
         }
     }
 
-    let rms = frameLength > 0 ? sqrt(sumSquares / Float(frameLength)) : 0.0
-    if rmsThreshold <= 0.0 || rms >= rmsThreshold {
-        recognitionRequest?.append(buffer)
-    }
-    if maxVal > currentPeak { currentPeak = maxVal }
+    do {
+        engine.prepare()
+        try engine.start()
+        audioEngine = engine
+        lastAudioBufferTime = Date()
 
-    let now = Date()
-    if now.timeIntervalSince(lastPeakPrintTime) >= 2.0 {
-        print(String(format: "PEAK:%.4f", currentPeak))
-        currentPeak = 0.0
-        lastPeakPrintTime = now
-    }
-}
-
-do {
-    audioEngine.prepare()
-    try audioEngine.start()
-    print("MIC_DEVICE:\(micName)")
-    print("LISTENING_STARTED")
-    startListeningCycle()
-
-    restartTimer = Timer.scheduledTimer(withTimeInterval: restartIntervalSec, repeats: true) { _ in
-        if !isDetected {
-            recognitionRequest?.endAudio()
-            startListeningCycle()
+        if !hasStartedOnce || micName != lastReportedMicName {
+            print("MIC_DEVICE:\(micName)")
+            lastReportedMicName = micName
         }
+        if !hasStartedOnce {
+            print("LISTENING_STARTED")
+            hasStartedOnce = true
+        }
+        startListeningCycle()
+    } catch {
+        if !hasStartedOnce {
+            fputs("ERROR: AudioEngine failed to start: \(error.localizedDescription)\n", stderr)
+            exit(1)
+        }
+        teardownAudioPipeline()
+        schedulePipelineRebuild(delaySec: errorRetryDelaySec, reason: "ENGINE_START_RETRY")
     }
-
-    RunLoop.main.run()
-} catch {
-    fputs("ERROR: AudioEngine failed to start: \(error.localizedDescription)\n", stderr)
-    exit(1)
 }
+
+rebuildAndStartPipeline(reason: "INITIAL_START")
+
+restartTimer = Timer.scheduledTimer(withTimeInterval: restartIntervalSec, repeats: true) { _ in
+    if !isDetected {
+        print("HEARTBEAT")
+        rebuildAndStartPipeline(reason: "SCHEDULED_RESTART")
+    }
+}
+
+// Audio Tap Watchdog：每 3 秒檢查一次麥克風音訊流是否掛起（超過 5 秒無 buffer 則強制重建）
+watchdogTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { _ in
+    if !isDetected && Date().timeIntervalSince(lastAudioBufferTime) > 5.0 {
+        print("WATCHDOG_RESTART")
+        rebuildAndStartPipeline(reason: "WATCHDOG_RESTART")
+    }
+}
+
+RunLoop.main.run()

@@ -63,7 +63,8 @@ function processNextAiTask() {
 
   isAiProcessing = true;
   const task = aiQueue.shift();
-  const { bot, chatId, tmpFilePath, contextPrompt, senderMeta } = task;
+  const { bot, chatId, tmpFilePath, contextPrompt, senderMeta, onComplete } =
+    task;
 
   const ollamaHost = process.env.OLLAMA_HOST || "http://localhost:11434";
   const ollamaModel = process.env.OLLAMA_MODEL || "gemma4:12b";
@@ -124,6 +125,14 @@ function processNextAiTask() {
           excludeId,
         );
       }
+
+      if (typeof onComplete === "function") {
+        try {
+          await onComplete(result);
+        } catch (cbErr) {
+          logger.error("RecordSkill", "AI 完成回調執行失敗", cbErr);
+        }
+      }
     } else {
       logger.error("RecordSkill", `AI 分析失敗: ${result.error}`);
       await bot.safeSendMessage(chatId, `⚠️ AI 分析失敗：\n${result.error}`);
@@ -144,8 +153,16 @@ function enqueueAiTask(
   tmpFilePath,
   contextPrompt,
   senderMeta = null,
+  onComplete = null,
 ) {
-  aiQueue.push({ bot, chatId, tmpFilePath, contextPrompt, senderMeta });
+  aiQueue.push({
+    bot,
+    chatId,
+    tmpFilePath,
+    contextPrompt,
+    senderMeta,
+    onComplete,
+  });
   processNextAiTask();
 }
 

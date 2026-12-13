@@ -8,13 +8,107 @@ const recordSkill = require("./record");
 let wakeProc = null;
 let isEnabled = false;
 let isCapturingCommand = false;
+let isSpeakingReply = false;
 let lastTriggerTime = 0;
+let lastHeartbeatAt = 0;
+let heartbeatWatchdogTimer = null;
+let lastFillerIndex = -1;
 let globalBotRef = null;
 let lastHeardSnippet = "(尚未收到聲音)";
 let activeMicDevice = "偵測中...";
 let latestMicPeak = "0.0000";
 let lastHeardStage = "PARTIAL";
 let pendingWakeCommand = "";
+
+const NATURAL_FILLER_REPLIES = [
+  "收到，我一陣覆你",
+  "明白晒，等我諗一諗先",
+  "好呀，我幫你睇睇，轉頭覆你",
+  "收到你，等我處理下先",
+  "無問題，我即刻幫你查下",
+  "聽清楚晒，陣間話你知",
+  "好嘅，畀少少時間我整理下",
+  "收到，我而家幫你跟進",
+  "明白，睇完即刻覆你",
+  "收到晒，等我分析下先",
+  "好，我記低咗，即刻幫你搞掂",
+  "明白晒，我查清楚就話你知",
+];
+
+function isVoiceReplyEnabled() {
+  return (
+    (process.env.WAKEWORD_VOICE_REPLY || "true").trim().toLowerCase() !==
+    "false"
+  );
+}
+
+function pickRandomFiller() {
+  let idx = Math.floor(Math.random() * NATURAL_FILLER_REPLIES.length);
+  if (NATURAL_FILLER_REPLIES.length > 1 && idx === lastFillerIndex) {
+    idx = (idx + 1 + Math.floor(Math.random() * (NATURAL_FILLER_REPLIES.length - 1))) % NATURAL_FILLER_REPLIES.length;
+  }
+  lastFillerIndex = idx;
+  return NATURAL_FILLER_REPLIES[idx];
+}
+
+function speakLocal(text) {
+  const cleanText = String(text || "").trim();
+  if (!cleanText) return Promise.resolve();
+
+  const hasChinese = /[\u4e00-\u9fff]/.test(cleanText);
+  const voice = hasChinese ? "Sin-Ji" : "Samantha";
+  const rate = hasChinese
+    ? process.env.TTS_ZH_RATE
+      ? parseInt(process.env.TTS_ZH_RATE, 10)
+      : null
+    : parseInt(process.env.TTS_EN_RATE || "145", 10);
+
+  const args = ["-v", voice];
+  if (rate && !isNaN(rate) && rate > 0) {
+    args.push("-r", String(rate));
+  }
+  args.push(cleanText);
+
+  return new Promise((resolve) => {
+    execFile("say", args, { timeout: 60000 }, (err) => {
+      if (err) {
+        logger.warn("WakeWordSkill", `本機語音播放失敗: ${err.message}`);
+      }
+      resolve();
+    });
+  });
+}
+
+function extractSpokenReply(analysisText) {
+  let text = String(analysisText || "").trim();
+  if (!text) return "";
+
+  // 移除常見報告標題行與 Emoji 標籤，保留核心回答內容
+  text = text
+    .replace(/🗣️\s*\*{0,2}對話總結[^：\n]*[：:]\*{0,2}\s*/g, "")
+    .replace(/💡\s*\*{0,2}建議回應\/?下一步行動[^：\n]*[：:]\*{0,2}\s*/g, "建議：")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[*_`#>~|]/g, "")
+    .replace(/^\s*[-•]\s+/gm, "")
+    .replace(/[\u{1F300}-\u{1FAFF}]/gu, "")
+    .replace(/\r?\n+/g, "。")
+    .replace(/\s{2,}/g, " ")
+    .replace(/。+/g, "。")
+    .trim();
+
+  const maxChars = 220;
+  if (text.length > maxChars) {
+    const sliced = text.slice(0, maxChars);
+    const lastPunct = Math.max(
+      sliced.lastIndexOf("。"),
+      sliced.lastIndexOf("！"),
+      sliced.lastIndexOf("？"),
+      sliced.lastIndexOf(". "),
+    );
+    text = lastPunct > 60 ? sliced.slice(0, lastPunct + 1) : `${sliced}...`;
+  }
+  return text;
+}
 
 const LUCKY_VARIANTS = [
   "lucky",
@@ -183,7 +277,15 @@ function getAllowedTelegramIds() {
     .filter((id) => !isNaN(id) && id > 0);
 }
 
+function clearHeartbeatWatchdog() {
+  if (heartbeatWatchdogTimer) {
+    clearInterval(heartbeatWatchdogTimer);
+    heartbeatWatchdogTimer = null;
+  }
+}
+
 function stopWakeWordListener() {
+  clearHeartbeatWatchdog();
   if (wakeProc) {
     try {
       wakeProc.kill("SIGKILL");
@@ -262,7 +364,7 @@ function startWakeWordViaTerminalFallback(phrase, execInfo) {
 }
 
 function startWakeWordListener() {
-  if (!isEnabled || isCapturingCommand || wakeProc) return;
+  if (!isEnabled || isCapturingCommand || isSpeakingReply || wakeProc) return;
 
   if (
     typeof recordSkill.isRecordingActive === "function" &&
@@ -282,12 +384,38 @@ function startWakeWordListener() {
   );
 
   let tccDenied = false;
+  lastHeartbeatAt = Date.now();
   wakeProc = spawn(execInfo.cmd, spawnArgs);
 
+  clearHeartbeatWatchdog();
+  const watchdogMs = Math.max(
+    30000,
+    parseInt(process.env.WAKEWORD_WATCHDOG_MS || "120000", 10) || 120000,
+  );
+  heartbeatWatchdogTimer = setInterval(() => {
+    if (!isEnabled || isCapturingCommand || isSpeakingReply || !wakeProc) return;
+    if (Date.now() - lastHeartbeatAt > watchdogMs) {
+      logger.warn(
+        "WakeWordSkill",
+        `⚠️ 喚醒監聽進程超過 ${watchdogMs}ms 無心跳輸出，強制重啟 wakeword_bin...`,
+      );
+      stopWakeWordListener();
+      setTimeout(startWakeWordListener, 1000);
+    }
+  }, 15000);
+
   wakeProc.stdout.on("data", (data) => {
+    lastHeartbeatAt = Date.now();
     const lines = data.toString().trim().split("\n");
     for (const line of lines) {
-      if (line.startsWith("MIC_DEVICE:")) {
+      if (line === "HEARTBEAT") {
+        continue;
+      } else if (line === "WATCHDOG_RESTART") {
+        logger.warn(
+          "WakeWordSkill",
+          "🔄 Swift 音訊流看門狗偵測到麥克風無輸出，已自動重建音訊管線",
+        );
+      } else if (line.startsWith("MIC_DEVICE:")) {
         activeMicDevice = line.replace("MIC_DEVICE:", "").trim();
         logger.info(
           "WakeWordSkill",
@@ -365,8 +493,9 @@ function startWakeWordListener() {
   });
 
   wakeProc.on("close", () => {
+    clearHeartbeatWatchdog();
     wakeProc = null;
-    if (isEnabled && !isCapturingCommand) {
+    if (isEnabled && !isCapturingCommand && !isSpeakingReply) {
       if (tccDenied) {
         startWakeWordViaTerminalFallback(phrase, execInfo);
       } else {
@@ -506,6 +635,12 @@ function handleWakeWordTriggered(initialCommand = "") {
               logger.warn("WakeWordSkill", "錄音體積過小，略過處理");
               fs.unlinkSync(tmpFilePath);
             } else {
+              if (isVoiceReplyEnabled()) {
+                const filler = pickRandomFiller();
+                logger.info("WakeWordSkill", `🗣️ 現場即時過場回應: "${filler}"`);
+                await speakLocal(filler);
+              }
+
               for (const targetId of allowedIds) {
                 await globalBotRef
                   .sendVoice(targetId, tmpFilePath, {
@@ -529,12 +664,35 @@ function handleWakeWordTriggered(initialCommand = "") {
                 ? `現場家人剛剛呼叫了喚醒詞「${phrase}」，緊接識別到的文字指令為：「${trimmedCmd}」。請結合以下後續錄音內容，總結他們的說話內容、意圖或需要協助的事項`
                 : `現場家人剛剛呼叫了喚醒詞「${phrase}」並說出以下內容，請總結他們的說話內容、意圖或需要協助的事項`;
 
+              const onAiComplete = isVoiceReplyEnabled()
+                ? async (aiResult) => {
+                    const spokenReply = extractSpokenReply(aiResult?.analysis);
+                    if (!spokenReply) return;
+
+                    isSpeakingReply = true;
+                    stopWakeWordListener();
+                    try {
+                      logger.info(
+                        "WakeWordSkill",
+                        `🔊 現場讀出 AI 回覆: "${spokenReply}"`,
+                      );
+                      await speakLocal(spokenReply);
+                    } finally {
+                      isSpeakingReply = false;
+                      if (isEnabled && !isCapturingCommand) {
+                        setTimeout(startWakeWordListener, resumeDelayMs);
+                      }
+                    }
+                  }
+                : null;
+
               recordSkill.enqueueAiTask(
                 globalBotRef,
                 primaryChatId,
                 tmpFilePath,
                 contextPrompt,
                 senderMeta,
+                onAiComplete,
               );
             }
           }
@@ -588,11 +746,13 @@ module.exports = {
         }
 
         const statusStr = isEnabled
-          ? wakeProc
-            ? "🟢 正在監聽中"
-            : isCapturingCommand
-              ? "🎙️ 正在智能錄音處理中"
-              : "🟡 待命重連中"
+          ? isSpeakingReply
+            ? "🔊 正在現場語音回覆中"
+            : wakeProc
+              ? "🟢 正在監聽中"
+              : isCapturingCommand
+                ? "🎙️ 正在智能錄音處理中"
+                : "🟡 待命重連中"
           : "🔴 已關閉";
         return bot.safeSendMessage(
           chatId,
