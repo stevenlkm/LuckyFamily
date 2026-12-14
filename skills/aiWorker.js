@@ -169,6 +169,34 @@ async function transcribeAudio(audioPath) {
   });
 }
 
+function normalizeKeepAlive(raw) {
+  const val = String(raw ?? '30m').trim();
+  if (!val) return '30m';
+  if (/^-?\d+$/.test(val)) return Number(val);
+  if (/^\d+(?:\.\d+)?(ns|us|µs|ms|s|m|h)$/.test(val)) return val;
+  console.warn(`[aiWorker] OLLAMA_KEEP_ALIVE 格式無效 (${val})，已退回預設 '30m'`);
+  return '30m';
+}
+
+async function requestOllamaGenerate(baseUrl, payload) {
+  const response = await fetch(`${baseUrl}/api/generate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  if (!response.ok) {
+    const errBody = await response.text().catch(() => '');
+    const detail = errBody ? errBody.trim() : '(empty body)';
+    const err = new Error(`Ollama API 錯誤 (HTTP ${response.status}, model=${payload.model}): ${detail}`);
+    err.status = response.status;
+    err.body = detail;
+    throw err;
+  }
+
+  return response.json();
+}
+
 /**
  * 第二階段：呼叫本地 Ollama API 結合廣播上下文進行對話脈絡分析
  */
@@ -202,35 +230,61 @@ async function analyzeWithOllama(transcribedText, context, mode = 'analysis') {
 [根據上下文脈絡提供 1-2 個建議的回應語句或應對行動]`;
   }
 
+  const baseUrl = String(ollamaHost || 'http://localhost:11434').trim().replace(/\/+$/, '');
+  const modelName = String(ollamaModel || '').trim();
   const ollamaThink =
     String(process.env.OLLAMA_THINK || 'false').trim().toLowerCase() === 'true';
-  const keepAlive = (process.env.OLLAMA_KEEP_ALIVE || '30m').trim() || '30m';
-  const numPredict =
+  const keepAlive = normalizeKeepAlive(process.env.OLLAMA_KEEP_ALIVE);
+
+  const defaultPredict = mode === 'voice_reply' ? 256 : 1024;
+  const rawPredict = Number(
     mode === 'voice_reply'
-      ? parseInt(process.env.OLLAMA_VOICE_NUM_PREDICT || '256', 10) || 256
-      : parseInt(process.env.OLLAMA_NUM_PREDICT || '1024', 10) || 1024;
+      ? (process.env.OLLAMA_VOICE_NUM_PREDICT ?? defaultPredict)
+      : (process.env.OLLAMA_NUM_PREDICT ?? defaultPredict)
+  );
+  const numPredict = Number.isFinite(rawPredict) && rawPredict > 0 ? Math.floor(rawPredict) : defaultPredict;
 
-  const response = await fetch(`${ollamaHost}/api/generate`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: ollamaModel,
-      prompt: prompt,
+  const rawTemp = Number(process.env.OLLAMA_TEMPERATURE ?? 0.7);
+  const temperature = Number.isFinite(rawTemp) && rawTemp >= 0 ? rawTemp : 0.7;
+
+  const primaryPayload = {
+    model: modelName,
+    prompt: String(prompt),
+    stream: false,
+    think: Boolean(ollamaThink),
+    keep_alive: keepAlive,
+    options: {
+      num_predict: numPredict,
+      temperature
+    }
+  };
+
+  try {
+    const data = await requestOllamaGenerate(baseUrl, primaryPayload);
+    return data.response;
+  } catch (err) {
+    if (!err.status) throw err;
+
+    console.error(`[aiWorker] Ollama 請求失敗，準備降級重試: ${err.message}`);
+    const fallbackPayload = {
+      model: modelName,
+      prompt: String(prompt),
       stream: false,
-      think: ollamaThink,
-      keep_alive: keepAlive,
+      think: false,
       options: {
-        num_predict: numPredict
+        num_predict: numPredict,
+        temperature
       }
-    })
-  });
+    };
 
-  if (!response.ok) {
-    throw new Error(`Ollama API 連線失敗 (HTTP ${response.status})。請確認 Ollama 已啟動且已下載 ${ollamaModel} 模型。`);
+    try {
+      const retryData = await requestOllamaGenerate(baseUrl, fallbackPayload);
+      return retryData.response;
+    } catch (retryErr) {
+      console.error(`[aiWorker] Ollama 降級重試仍失敗: ${retryErr.message}`);
+      throw new Error(`${retryErr.message} (初次錯誤: ${err.message})`);
+    }
   }
-
-  const data = await response.json();
-  return data.response;
 }
 
 /**
