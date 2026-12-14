@@ -1,13 +1,122 @@
 const { parentPort, workerData } = require('worker_threads');
-const { exec } = require('child_process');
+const { exec, execFile, execFileSync } = require('child_process');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
 const { filePath, ollamaHost, ollamaModel, contextPrompt, replyMode } = workerData;
 
+function expandHome(targetPath) {
+  if (!targetPath) return '';
+  const trimmed = targetPath.trim();
+  if (trimmed === '~') return os.homedir();
+  if (trimmed.startsWith('~/')) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
+
+function resolveExecutable(candidates) {
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const expanded = expandHome(candidate);
+    if (expanded.includes('/')) {
+      if (fs.existsSync(expanded)) return expanded;
+    } else {
+      try {
+        const found = execFileSync('which', [expanded], {
+          stdio: ['ignore', 'pipe', 'ignore'],
+          timeout: 3000
+        }).toString().trim();
+        if (found) return found;
+      } catch (e) {}
+    }
+  }
+  return null;
+}
+
+function execFileAsync(cmd, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, options, (error, stdout, stderr) => {
+      if (error) {
+        error.stdout = stdout;
+        error.stderr = stderr;
+        return reject(error);
+      }
+      resolve({ stdout, stderr });
+    });
+  });
+}
+
 /**
- * 自動尋找 macOS 上 whisper 執行檔路徑或退回指令
+ * 優先嘗試本機原生 C++ whisper.cpp (Metal GPU 加速)
+ */
+async function transcribeWithWhisperCpp(audioPath) {
+  const customBin = (process.env.WHISPER_CPP_BIN || '').trim();
+  const binPath = resolveExecutable([
+    customBin,
+    '/opt/homebrew/bin/whisper-cli',
+    '/usr/local/bin/whisper-cli',
+    'whisper-cli'
+  ]);
+  if (!binPath) return null;
+
+  const modelPath = expandHome(
+    process.env.WHISPER_CPP_MODEL || '~/.local/share/whisper/ggml-base.bin'
+  );
+  if (!modelPath || !fs.existsSync(modelPath)) {
+    console.warn(`whisper-cli 已找到 (${binPath})，但找不到模型檔: ${modelPath}，降級使用 Python whisper`);
+    return null;
+  }
+
+  const ffmpegBin = resolveExecutable([
+    '/opt/homebrew/bin/ffmpeg',
+    '/usr/local/bin/ffmpeg',
+    'ffmpeg'
+  ]);
+  if (!ffmpegBin) {
+    console.warn('找不到 ffmpeg，無法轉檔為 16kHz WAV，降級使用 Python whisper');
+    return null;
+  }
+
+  const tmpWavPath = path.join(
+    os.tmpdir(),
+    `whisper_16k_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.wav`
+  );
+
+  try {
+    await execFileAsync(
+      ffmpegBin,
+      ['-y', '-i', audioPath, '-ar', '16000', '-ac', '1', '-c:a', 'pcm_s16le', tmpWavPath],
+      { timeout: 30000 }
+    );
+
+    const { stdout } = await execFileAsync(
+      binPath,
+      ['-m', modelPath, '-f', tmpWavPath, '-l', 'auto', '-nt'],
+      { timeout: 120000 }
+    );
+
+    const text = (stdout || '').trim();
+    if (text) return text;
+
+    console.warn('whisper-cli 輸出為空，降級使用 Python whisper');
+    return null;
+  } catch (err) {
+    const detail = (err.stderr || err.message || '').toString().trim();
+    console.warn(`whisper-cli 轉寫失敗，降級使用 Python whisper: ${detail}`);
+    return null;
+  } finally {
+    if (fs.existsSync(tmpWavPath)) {
+      try {
+        fs.unlinkSync(tmpWavPath);
+      } catch (e) {}
+    }
+  }
+}
+
+/**
+ * 自動尋找 macOS 上 Python whisper 執行檔路徑或退回指令
  */
 function getWhisperCmd(audioPath) {
   const home = os.homedir();
@@ -32,8 +141,12 @@ function getWhisperCmd(audioPath) {
 
 /**
  * 第一階段：語音轉文字 (STT - Speech to Text)
+ * 優先使用原生 C++ whisper.cpp (whisper-cli)，失敗或未安裝則安全降級至 Python whisper
  */
-function transcribeAudio(audioPath) {
+async function transcribeAudio(audioPath) {
+  const cppText = await transcribeWithWhisperCpp(audioPath);
+  if (cppText) return cppText;
+
   return new Promise((resolve) => {
     const cmd = getWhisperCmd(audioPath);
 
