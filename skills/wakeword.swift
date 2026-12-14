@@ -189,6 +189,7 @@ var currentPeak: Float = 0.0
 var currentRms: Float = 0.0
 var lastPeakPrintTime = Date()
 var lastAudioBufferTime = Date()
+var lastNonZeroRmsTime = Date()
 var heartbeatTimer: Timer?
 
 func teardownAudioPipeline() {
@@ -291,6 +292,17 @@ func rebuildAndStartPipeline(reason: String) {
         return
     }
     recognizer = newRecognizer
+    var onDeviceSupported = false
+    if #available(macOS 10.15, *) {
+        onDeviceSupported = newRecognizer.supportsOnDeviceRecognition
+    }
+    let effectiveRestartSec = onDeviceSupported ? restartIntervalSec : min(restartIntervalSec, 25.0)
+    restartTimer?.invalidate()
+    restartTimer = Timer.scheduledTimer(withTimeInterval: effectiveRestartSec, repeats: true) { _ in
+        if !isDetected {
+            rebuildAndStartPipeline(reason: "SCHEDULED_RESTART")
+        }
+    }
 
     let micName = getDefaultInputDeviceName()
     let engine = AVAudioEngine()
@@ -335,6 +347,9 @@ func rebuildAndStartPipeline(reason: String) {
 
         let rms = frameLength > 0 ? sqrt(sumSquares / Float(frameLength)) : 0.0
         currentRms = rms
+        if rms > 0.0 {
+            lastNonZeroRmsTime = Date()
+        }
         if rmsThreshold <= 0.0 || rms >= rmsThreshold {
             recognitionRequest?.append(buffer)
         }
@@ -353,12 +368,14 @@ func rebuildAndStartPipeline(reason: String) {
         try engine.start()
         audioEngine = engine
         lastAudioBufferTime = Date()
+        lastNonZeroRmsTime = Date()
 
         if !hasStartedOnce || micName != lastReportedMicName {
             print("MIC_DEVICE:\(micName)")
             lastReportedMicName = micName
         }
         if !hasStartedOnce {
+            print("RECOGNITION_MODE:\(onDeviceSupported ? "ON_DEVICE" : "ONLINE")")
             print("LISTENING_STARTED")
             hasStartedOnce = true
         }
@@ -375,12 +392,6 @@ func rebuildAndStartPipeline(reason: String) {
 
 rebuildAndStartPipeline(reason: "INITIAL_START")
 
-restartTimer = Timer.scheduledTimer(withTimeInterval: restartIntervalSec, repeats: true) { _ in
-    if !isDetected {
-        rebuildAndStartPipeline(reason: "SCHEDULED_RESTART")
-    }
-}
-
 // 每 10 秒輸出高頻心跳與當前 RMS，供 Node.js 父進程看門狗監控
 heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { _ in
     if !isDetected {
@@ -388,10 +399,17 @@ heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { _
     }
 }
 
-// Audio Tap Watchdog：每 2 秒檢查一次麥克風音訊流，若連續 5 秒無音訊幀直接 exit(1) 交由 Node.js 秒速拉起全新進程
+// Audio Tap Watchdog：每 2 秒檢查一次麥克風音訊流
+// a) 超過 4.0 秒無回調 -> 立即 exit(1)
+// b) 連續 15.0 秒所有音訊幀 rms == 0.0（硬體假死）-> 立即 exit(1)
 watchdogTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
-    if !isDetected && Date().timeIntervalSince(lastAudioBufferTime) > 5.0 {
-        fputs("ERROR: Audio tap stalled (>5s without audio frames), exiting for clean respawn\n", stderr)
+    if isDetected { return }
+    let now = Date()
+    if now.timeIntervalSince(lastAudioBufferTime) > 4.0 {
+        fputs("ERROR: Audio tap stalled (>4.0s without callback), exiting for clean respawn\n", stderr)
+        stopEngineAndExit(code: 1)
+    } else if now.timeIntervalSince(lastNonZeroRmsTime) > 15.0 {
+        fputs("ERROR: CoreAudio dead mic detected (rms == 0.0 for >15.0s), exiting for clean respawn\n", stderr)
         stopEngineAndExit(code: 1)
     }
 }

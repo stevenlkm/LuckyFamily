@@ -21,6 +21,8 @@ let latestMicPeak = "0.0000";
 let lastHeardStage = "PARTIAL";
 let pendingWakeCommand = "";
 
+const WAKE_ACK_PHRASES = ["喺度", "講啦", "聽緊"];
+
 const NATURAL_FILLER_REPLIES = [
   "收到，我一陣覆你",
   "明白晒，等我諗一諗先",
@@ -411,7 +413,7 @@ function startWakeWordListener() {
   const useCaffeinate = process.platform === "darwin";
   const spawnCmd = useCaffeinate ? "caffeinate" : execInfo.cmd;
   const finalArgs = useCaffeinate
-    ? ["-i", "-s", execInfo.cmd, ...spawnArgs]
+    ? ["-i", "-s", "-m", execInfo.cmd, ...spawnArgs]
     : spawnArgs;
   const proc = spawn(spawnCmd, finalArgs, { detached: true });
   wakeProc = proc;
@@ -438,7 +440,7 @@ function startWakeWordListener() {
 
   const rotateMs = Math.max(
     30000,
-    parseInt(process.env.WAKEWORD_PROCESS_ROTATE_MS || "180000", 10) || 180000,
+    parseInt(process.env.WAKEWORD_PROCESS_ROTATE_MS || "120000", 10) || 120000,
   );
   processRotateTimer = setTimeout(() => {
     if (!isEnabled || isCapturingCommand || isSpeakingReply || wakeProc !== proc)
@@ -471,6 +473,9 @@ function startWakeWordListener() {
         );
       } else if (line.startsWith("PEAK:")) {
         latestMicPeak = line.replace("PEAK:", "").trim();
+      } else if (line.startsWith("RECOGNITION_MODE:")) {
+        const mode = line.replace("RECOGNITION_MODE:", "").trim();
+        logger.info("WakeWordSkill", `🧠 語音辨識引擎模式: ${mode}`);
       } else if (line.includes("LISTENING_STARTED")) {
         logger.info(
           "WakeWordSkill",
@@ -556,10 +561,42 @@ function startWakeWordListener() {
   });
 }
 
+function playWakeFeedback() {
+  const icqSoundPath = path.join(
+    __dirname,
+    "..",
+    "assets",
+    "sounds",
+    "icq-uh-oh.mp3",
+  );
+  const fallbackChimePath = path.join(
+    __dirname,
+    "..",
+    "assets",
+    "sounds",
+    "chime.mp3",
+  );
+
+  const playFile = (filePath) =>
+    new Promise((resolve) => {
+      execFile("afplay", [filePath], { timeout: 4000 }, () => resolve());
+    });
+
+  if (fs.existsSync(icqSoundPath)) {
+    return playFile(icqSoundPath);
+  }
+  if (fs.existsSync(fallbackChimePath)) {
+    return playFile(fallbackChimePath);
+  }
+  const ack =
+    WAKE_ACK_PHRASES[Math.floor(Math.random() * WAKE_ACK_PHRASES.length)];
+  return speakLocal(ack);
+}
+
 /**
- * 聽到「Lucky AI」後：播放 icq-uh-oh.mp3 提示音 -> 智能人聲偵測錄音 -> 轉發錄音檔與 Ollama 分析
+ * 聽到「Lucky AI」後：播放短促提示音或隨機應聲 -> 播完即刻智能人聲偵測錄音 -> 轉發錄音檔與 Ollama 分析
  */
-function handleWakeWordTriggered(initialCommand = "") {
+async function handleWakeWordTriggered(initialCommand = "") {
   if (!globalBotRef) return;
   isCapturingCommand = true;
 
@@ -588,41 +625,15 @@ function handleWakeWordTriggered(initialCommand = "") {
   );
   const silenceStop = process.env.VAD_SILENCE_SECONDS || "2.2";
   const noSpeechTimeout = process.env.VAD_NO_SPEECH_TIMEOUT || "6.0";
-  const postWakeDelayMs = parseInt(
-    process.env.WAKEWORD_POST_WAKE_DELAY_MS || "250",
-    10,
-  );
   const resumeDelayMs = parseInt(
     process.env.WAKEWORD_RESUME_DELAY_MS || "500",
     10,
   );
   const phrase = (process.env.WAKEWORD_PHRASE || "Lucky AI").trim();
 
-  // 優先播放經典 ICQ "Uh-oh!" 提示音，若不存在則降級為 chime.mp3 或語音提示
-  const icqSoundPath = path.join(
-    __dirname,
-    "..",
-    "assets",
-    "sounds",
-    "icq-uh-oh.mp3",
-  );
-  const fallbackChimePath = path.join(
-    __dirname,
-    "..",
-    "assets",
-    "sounds",
-    "chime.mp3",
-  );
+  await playWakeFeedback();
 
-  if (fs.existsSync(icqSoundPath)) {
-    execFile("afplay", [icqSoundPath], () => {});
-  } else if (fs.existsSync(fallbackChimePath)) {
-    execFile("afplay", [fallbackChimePath], () => {});
-  } else {
-    execFile("say", ["-v", "Sin-Ji", "喺度，請講"], () => {});
-  }
-
-  setTimeout(() => {
+  if (true) {
     const tmpFilePath = path.join(os.tmpdir(), `wake_${Date.now()}.m4a`);
     const recExec = getRecordExecutable();
     const spawnArgs = [
@@ -753,7 +764,7 @@ function handleWakeWordTriggered(initialCommand = "") {
         }
       },
     );
-  }, postWakeDelayMs);
+  }
 }
 
 module.exports = {
