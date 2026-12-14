@@ -818,12 +818,41 @@ function playSoundNonBlocking(candidates) {
   return false;
 }
 
+function resolveWakeSoundCandidates() {
+  const candidates = [];
+  const envSound = (process.env.WAKEWORD_SOUND_FILE || "").trim();
+  if (envSound) {
+    const resolvedEnv = path.isAbsolute(envSound)
+      ? envSound
+      : path.resolve(__dirname, "..", envSound);
+    candidates.push(resolvedEnv);
+  }
+
+  const soundsDir = path.join(__dirname, "..", "assets", "sounds");
+  const defaultChime = path.join(soundsDir, "chime.mp3");
+  candidates.push(defaultChime);
+
+  if (fs.existsSync(soundsDir)) {
+    try {
+      const mp3Files = fs
+        .readdirSync(soundsDir)
+        .filter((f) => f.toLowerCase().endsWith(".mp3"))
+        .sort();
+      for (const file of mp3Files) {
+        const fullPath = path.join(soundsDir, file);
+        if (!candidates.includes(fullPath)) {
+          candidates.push(fullPath);
+        }
+      }
+    } catch (e) {}
+  }
+
+  candidates.push("/System/Library/Sounds/Tink.aiff");
+  return candidates;
+}
+
 function playWakeFeedbackNonBlocking() {
-  const candidates = [
-    "/System/Library/Sounds/Tink.aiff",
-    path.join(__dirname, "..", "assets", "sounds", "chime.mp3"),
-    path.join(__dirname, "..", "assets", "sounds", "icq-uh-oh.mp3"),
-  ];
+  const candidates = resolveWakeSoundCandidates();
   if (!playSoundNonBlocking(candidates)) {
     const ack =
       WAKE_ACK_PHRASES[Math.floor(Math.random() * WAKE_ACK_PHRASES.length)];

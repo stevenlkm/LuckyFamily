@@ -825,23 +825,47 @@ module.exports = {
     },
     {
       cmd: "repeat",
-      desc: "重複廣播上一次嘅語句與相同房間組合並啟動現場錄音 (別名: /rep)",
-      regex: /^\/(repeat|rep)$/,
-      handler: (bot, msg) => {
+      desc: "重複廣播上一次語句並啟動現場錄音，支援 1/2/4/8/16 房間組合（如 `/repeat 8`、`/repeat 10`，不帶數字套用 DEFAULT_SAY_MASK，別名: /rep）",
+      regex: /^\/(repeat|rep)(?:\s*(\d+))?$/i,
+      handler: (bot, msg, match) => {
         const chatId = msg.chat.id;
+        const lineMode = isLinePlatform(msg);
+        const maskParam =
+          match && match[2] !== undefined ? parseInt(match[2], 10) : null;
+
+        if (maskParam === 0) {
+          return bot.safeSendMessage(
+            chatId,
+            buildBitmaskHelpText(lineMode),
+            lineMode
+              ? { quickReply: buildLineQuickReplyItems() }
+              : { parse_mode: "Markdown" },
+          );
+        }
 
         if (!lastSpokenText) {
           return bot.safeSendMessage(
             chatId,
-            "⚠️ 目前沒有可重複嘅上一次廣播紀錄。",
+            "⚠️ 目前沒有可重複嘅上一次廣播紀錄。\n💡 用法：`/repeat` 或 `/repeat <1/2/4/8/16組合>`（如 `/repeat 8`、`/repeat 10`）",
+            lineMode ? {} : { parse_mode: "Markdown" },
           );
         }
 
-        bot.safeSendMessage(
-          chatId,
-          `🔄 正在重複廣播上一次語句：\n"${lastSpokenText}"`,
-        );
-        broadcastText(bot, msg, lastSpokenText, lastSpokenMask);
+        const defaultMask = parseInt(process.env.DEFAULT_SAY_MASK || "1", 10);
+        const effectiveMask =
+          maskParam !== null && !isNaN(maskParam) ? maskParam : defaultMask;
+        const { playLocal, castDevices, activeLabels } =
+          resolveTargetsByBitmask(effectiveMask);
+
+        if (playLocal || castDevices.length > 0) {
+          const targetDesc =
+            activeLabels.join(" + ") || `編號 ${effectiveMask}`;
+          bot.safeSendMessage(
+            chatId,
+            `🔄 正在重複廣播上一次語句（目標：${targetDesc}）：\n"${lastSpokenText}"`,
+          );
+        }
+        broadcastText(bot, msg, lastSpokenText, effectiveMask);
       },
     },
   ],
