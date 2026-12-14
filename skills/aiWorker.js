@@ -262,9 +262,12 @@ async function analyzeWithOllama(
     : '';
   const historyLines = Array.isArray(history)
     ? history
-        .filter((item) => item && item.content)
+        .filter((item) => item && (item.text || item.content))
         .slice(-10)
-        .map((item) => `${item.role === 'assistant' ? '管家' : '家人'}：${String(item.content).trim()}`)
+        .map((item) => {
+          const msgText = String(item.text || item.content).trim();
+          return `${item.role === 'assistant' ? '管家' : '用戶'}：${msgText}`;
+        })
     : [];
 
   let prompt = '';
@@ -275,14 +278,14 @@ async function analyzeWithOllama(
       prompt += `【喚醒情境】：${context}\n\n`;
     }
     if (historyLines.length > 0) {
-      prompt += `【剛才對話上下文（請延續脈絡回答）】：\n${historyLines.join('\n')}\n\n`;
+      prompt += `【剛才對話紀錄】（你必須承接上文脈絡回答）：\n${historyLines.join('\n')}\n\n`;
     }
     if (imagesBase64.length > 0) {
-      prompt += `【現場 CCTV 視覺畫面】：已附上家人說話期間每秒擷取的 ${imagesBase64.length} 張連續畫面（由早到晚排列）。${dualHint}如家人的問題涉及現場環境、手上物品、人物動態等，請直接根據畫面如實回答。\n\n`;
+      prompt += `【現場 CCTV 視覺畫面】：已附上最新 ${imagesBase64.length} 張現場關鍵幀（由早到晚排列）。${dualHint}用戶正在鏡頭前與你互動，請仔細觀察附圖中人物手部拿著的物體（形狀、顏色、結構，如扭計骰等）、動作及雙鏡頭（左廣角、右追蹤）細節，直接回答用戶問題。\n\n`;
     }
-    prompt += `【家人剛剛說的內容】：\n"${transcribedText}"\n\n`;
+    prompt += `【用戶剛剛說的內容】：\n"${transcribedText}"\n\n`;
     prompt += `【嚴格回覆要求】：
-1. 直接以第一人稱口語（廣東話為主，若對方講英文則用英文）回答問題或回應請求。
+1. 直接以第一人稱口語（廣東話為主，若對方講英文則用英文）回答問題或回應請求；若有【剛才對話紀錄】，必須承接上文回答。
 2. 嚴禁輸出分析報告格式、標題（如「對話總結」、「建議回應」）、免責聲明、Markdown 符號或「1. ... 2. ...」選項清單。
 3. 字數嚴格控制在 1 至 2 句精簡口語之內，適合直接經喇叭讀出。`;
   } else {
@@ -371,6 +374,26 @@ async function analyzeWithOllama(
   }
 }
 
+function isConversationEndPhrase(text) {
+  const raw = String(text || '').trim();
+  if (!raw) return false;
+  const cleaned = raw
+    .replace(/[，。！？、,.!?\s~～「」"']/g, '')
+    .toLowerCase();
+  if (!cleaned) return false;
+
+  const zhKeywords = ['拜拜', '再見', '收線', '唔該晒', '冇嘢啦', '冇事啦', '退下'];
+  const enRegex = /\b(bye|goodbye|stop|end)\b/i;
+  const endSuffixRegex = /(拜拜|再見|收線|退下|bye|goodbye)$/i;
+
+  if (endSuffixRegex.test(cleaned)) return true;
+  if (cleaned.length <= 24) {
+    if (zhKeywords.some((kw) => cleaned.includes(kw))) return true;
+    if (enRegex.test(raw)) return true;
+  }
+  return false;
+}
+
 /**
  * Worker 線程執行主入口
  */
@@ -383,6 +406,16 @@ async function analyzeWithOllama(
       parentPort.postMessage({
         success: false,
         error: `無法進行語音轉寫。💡 請先喺 Mac Terminal 執行 \`python3 -m pip install openai-whisper\` 完成安裝。`
+      });
+      return;
+    }
+
+    if (replyMode === 'voice_reply' && isConversationEndPhrase(transcribedText)) {
+      parentPort.postMessage({
+        success: true,
+        transcription: transcribedText,
+        analysis: '好嘅，有需要再叫我，拜拜！',
+        isExitPhrase: true
       });
       return;
     }

@@ -829,8 +829,10 @@ function resolveWakeSoundCandidates() {
   }
 
   const soundsDir = path.join(__dirname, "..", "assets", "sounds");
-  const defaultChime = path.join(soundsDir, "chime.mp3");
-  candidates.push(defaultChime);
+  const primaryWakeSound = path.join(soundsDir, "icq-uh-oh.mp3");
+  const fallbackChime = path.join(soundsDir, "chime.mp3");
+  candidates.push(primaryWakeSound);
+  candidates.push(fallbackChime);
 
   if (fs.existsSync(soundsDir)) {
     try {
@@ -878,6 +880,40 @@ function cleanupFiles(filePaths) {
       } catch (e) {}
     }
   }
+}
+
+function clearSessionHistory(historyArr) {
+  if (Array.isArray(historyArr)) {
+    historyArr.length = 0;
+  }
+}
+
+function isConversationEndPhrase(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return false;
+  const cleaned = raw
+    .replace(/[，。！？、,.!?\s~～「」"']/g, "")
+    .toLowerCase();
+  if (!cleaned) return false;
+
+  const zhKeywords = [
+    "拜拜",
+    "再見",
+    "收線",
+    "唔該晒",
+    "冇嘢啦",
+    "冇事啦",
+    "退下",
+  ];
+  const enRegex = /\b(bye|goodbye|stop|end)\b/i;
+  const endSuffixRegex = /(拜拜|再見|收線|退下|bye|goodbye)$/i;
+
+  if (endSuffixRegex.test(cleaned)) return true;
+  if (cleaned.length <= 24) {
+    if (zhKeywords.some((kw) => cleaned.includes(kw))) return true;
+    if (enRegex.test(raw)) return true;
+  }
+  return false;
 }
 
 function startCctvBurstCapture() {
@@ -1075,13 +1111,37 @@ async function captureVoiceTurn({
       spawnArgs,
       recordTimeoutMs,
     );
-    const capturedFrames = cctvBurst ? cctvBurst.stop() : [];
+    const rawFrames = cctvBurst ? cctvBurst.stop() : [];
     cctvBurst = null;
+
+    const validFrames = [];
+    const discardedFrames = [];
+    for (const framePath of rawFrames) {
+      let valid = false;
+      try {
+        if (framePath && fs.existsSync(framePath)) {
+          valid = fs.statSync(framePath).size >= 3072;
+        }
+      } catch (e) {}
+      if (valid) {
+        validFrames.push(framePath);
+      } else {
+        discardedFrames.push(framePath);
+      }
+    }
+    const capturedFrames = validFrames.slice(-3);
+    const staleFrames = validFrames.slice(0, Math.max(0, validFrames.length - 3));
+    cleanupFiles([...discardedFrames, ...staleFrames]);
 
     if (capturedFrames.length > 0) {
       logger.info(
         "WakeWordSkill",
-        `📸 錄音期間同步擷取 ${capturedFrames.length} 張 CCTV 視覺關鍵幀`,
+        `[CCTV-Vision] 成功擷取 ${capturedFrames.length} 張畫面傳送至 AI`,
+      );
+    } else if (isCctvVisualEnabled()) {
+      logger.warn(
+        "WakeWordSkill",
+        "[CCTV-Vision] 成功擷取 0 張畫面傳送至 AI",
       );
     }
 
@@ -1095,6 +1155,7 @@ async function captureVoiceTurn({
       logger.error("WakeWordSkill", `喚醒後錄音失敗: ${errMsg}`);
       if (fs.existsSync(tmpFilePath)) fs.unlinkSync(tmpFilePath);
       cleanupFiles(capturedFrames);
+      clearSessionHistory(conversationHistory);
       return;
     }
 
@@ -1107,10 +1168,11 @@ async function captureVoiceTurn({
     if (!stats.hasSpeech && stats.reason === "NO_SPEECH") {
       fs.unlinkSync(tmpFilePath);
       cleanupFiles(capturedFrames);
+      clearSessionHistory(conversationHistory);
       if (isFollowUp) {
         logger.info(
           "WakeWordSkill",
-          `🔇 追問待機 ${noSpeechTimeout} 秒無人說話，靜默退出多輪對話並恢復喚醒監聽。`,
+          `🔇 追問待機 ${noSpeechTimeout} 秒無人說話，已清空短期記憶並靜默退出多輪對話。`,
         );
       } else if (trimmedCmd) {
         logger.info(
@@ -1135,6 +1197,7 @@ async function captureVoiceTurn({
       logger.warn("WakeWordSkill", "錄音體積過小，略過處理");
       fs.unlinkSync(tmpFilePath);
       cleanupFiles(capturedFrames);
+      clearSessionHistory(conversationHistory);
     } else {
       if (!isFollowUp && isVoiceReplyEnabled()) {
         const filler = pickRandomFiller();
@@ -1184,18 +1247,52 @@ async function captureVoiceTurn({
 
       const onAiComplete = voiceReplyActive
         ? async (aiResult) => {
+            const userText = String(aiResult?.transcription || "").trim();
+            const isExitTurn =
+              Boolean(aiResult?.isExitPhrase) ||
+              isConversationEndPhrase(userText);
+
+            if (isExitTurn) {
+              const farewell = "好嘅，有需要再叫我，拜拜！";
+              clearSessionHistory(conversationHistory);
+              setSpeakingLock(true);
+              stopWakeWordListener();
+              try {
+                logger.info(
+                  "WakeWordSkill",
+                  `👋 偵測到終止對話關鍵詞 ("${userText}")，讀出道別並清空記憶`,
+                );
+                await speakLocal(farewell);
+              } finally {
+                setSpeakingLock(false);
+              }
+              if (isEnabled && !isCapturingCommand && !isSpeakingReply) {
+                setTimeout(startWakeWordListener, resumeDelayMs);
+              }
+              return;
+            }
+
             const spokenReply = extractSpokenReply(aiResult?.analysis);
-            const nextHistory = [
-              ...conversationHistory,
-              {
+            const assistantText = String(
+              spokenReply || aiResult?.analysis || "",
+            ).trim();
+            if (userText) {
+              conversationHistory.push({
                 role: "user",
-                content: aiResult?.transcription || "",
-              },
-              {
+                text: userText,
+                content: userText,
+              });
+            }
+            if (assistantText) {
+              conversationHistory.push({
                 role: "assistant",
-                content: spokenReply || aiResult?.analysis || "",
-              },
-            ].slice(-10);
+                text: assistantText,
+                content: assistantText,
+              });
+            }
+            if (conversationHistory.length > 10) {
+              conversationHistory.splice(0, conversationHistory.length - 10);
+            }
 
             if (spokenReply) {
               setSpeakingLock(true);
@@ -1225,16 +1322,20 @@ async function captureVoiceTurn({
                 initialCommand: "",
                 isFollowUp: true,
                 followUpTurn: nextTurn,
-                conversationHistory: nextHistory,
+                conversationHistory,
               });
-            } else if (isEnabled && !isCapturingCommand && !isSpeakingReply) {
-              setTimeout(startWakeWordListener, resumeDelayMs);
+            } else {
+              clearSessionHistory(conversationHistory);
+              if (isEnabled && !isCapturingCommand && !isSpeakingReply) {
+                setTimeout(startWakeWordListener, resumeDelayMs);
+              }
             }
           }
         : null;
 
       const onAiError = voiceReplyActive
         ? () => {
+            clearSessionHistory(conversationHistory);
             if (isEnabled && !isCapturingCommand && !isSpeakingReply) {
               setTimeout(startWakeWordListener, resumeDelayMs);
             }
@@ -1249,7 +1350,7 @@ async function captureVoiceTurn({
         senderMeta,
         onAiComplete,
         {
-          conversationHistory,
+          conversationHistory: [...conversationHistory],
           imagePaths: capturedFrames,
           onError: onAiError,
         },
@@ -1260,6 +1361,7 @@ async function captureVoiceTurn({
       cleanupFiles(cctvBurst.stop());
       cctvBurst = null;
     }
+    clearSessionHistory(conversationHistory);
     logger.error("WakeWordSkill", `喚醒處理流程異常: ${err.message}`);
   } finally {
     setCapturingLock(false);
@@ -1279,11 +1381,12 @@ async function handleWakeWordTriggered(initialCommand = "") {
     return;
   }
 
+  const sessionHistory = [];
   await captureVoiceTurn({
     initialCommand,
     isFollowUp: false,
     followUpTurn: 0,
-    conversationHistory: [],
+    conversationHistory: sessionHistory,
   });
 }
 

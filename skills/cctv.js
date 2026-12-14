@@ -76,9 +76,9 @@ function captureBurstFrame(camKey = "stream2", outPath, timeoutMs = 2000) {
     "-update",
     "1",
     "-vf",
-    "scale=640:-1",
+    "scale=800:-1",
     "-q:v",
-    "4",
+    "3",
     outPath,
   ];
 
@@ -112,7 +112,14 @@ function captureBurstFrame(camKey = "stream2", outPath, timeoutMs = 2000) {
         }
         try {
           const stat = fs.statSync(outPath);
-          finish(stat.size > 512);
+          if (stat.size >= 3072) {
+            finish(true);
+          } else {
+            try {
+              fs.unlinkSync(outPath);
+            } catch (e) {}
+            finish(false);
+          }
         } catch (e) {
           finish(false);
         }
@@ -219,7 +226,7 @@ function captureDualBurstFrame(
       "-map",
       "[v]",
       "-q:v",
-      "4",
+      "3",
       outPath,
     ];
 
@@ -267,9 +274,10 @@ function captureDualBurstFrame(
           }
           if (!error && fs.existsSync(outPath)) {
             try {
-              if (fs.statSync(outPath).size > 512) {
+              if (fs.statSync(outPath).size >= 3072) {
                 return finishMerge({ ok: true, isDual: true });
               }
+              fs.unlinkSync(outPath);
             } catch (e) {}
           }
           fallbackSingle();
