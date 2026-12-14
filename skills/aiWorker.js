@@ -4,7 +4,15 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-const { filePath, ollamaHost, ollamaModel, contextPrompt, replyMode } = workerData;
+const {
+  filePath,
+  ollamaHost,
+  ollamaModel,
+  contextPrompt,
+  replyMode,
+  conversationHistory = [],
+  imagePaths = []
+} = workerData;
 
 function expandHome(targetPath) {
   if (!targetPath) return '';
@@ -197,16 +205,53 @@ async function requestOllamaGenerate(baseUrl, payload) {
   return response.json();
 }
 
+function loadImagesAsBase64(pathsList) {
+  if (!Array.isArray(pathsList) || pathsList.length === 0) return [];
+  const images = [];
+  for (const imgPath of pathsList) {
+    if (!imgPath || typeof imgPath !== 'string') continue;
+    try {
+      if (fs.existsSync(imgPath)) {
+        const buf = fs.readFileSync(imgPath);
+        if (buf && buf.length > 0) {
+          images.push(buf.toString('base64'));
+        }
+      }
+    } catch (e) {}
+  }
+  return images;
+}
+
 /**
- * 第二階段：呼叫本地 Ollama API 結合廣播上下文進行對話脈絡分析
+ * 第二階段：呼叫本地 Ollama API 結合廣播上下文、多輪對話歷史與視覺連拍畫面進行分析
  */
-async function analyzeWithOllama(transcribedText, context, mode = 'analysis') {
+async function analyzeWithOllama(
+  transcribedText,
+  context,
+  mode = 'analysis',
+  history = [],
+  imgPaths = []
+) {
+  const imagesBase64 = loadImagesAsBase64(imgPaths);
+  const historyLines = Array.isArray(history)
+    ? history
+        .filter((item) => item && item.content)
+        .slice(-10)
+        .map((item) => `${item.role === 'assistant' ? '管家' : '家人'}：${String(item.content).trim()}`)
+    : [];
+
   let prompt = '';
 
   if (mode === 'voice_reply') {
     prompt = `你是「Lucky AI」家居智能管家。現場家人剛剛透過咪高風對你說話，請直接以「自然口語第一人稱管家」身分簡短回答。\n\n`;
     if (context) {
       prompt += `【喚醒情境】：${context}\n\n`;
+    }
+    if (historyLines.length > 0) {
+      prompt += `【剛才對話上下文（請延續脈絡回答）】：\n${historyLines.join('\n')}\n\n`;
+    }
+    if (imagesBase64.length > 0) {
+      prompt += `【現場 CCTV 視覺畫面】：已附上家人說話期間每秒擷取的 ${imagesBase64.length} 張連續畫面（由早到晚排列）。如家人的問題涉及現場環境、手上物品、人物動態等，請直接根據畫面如實回答。\n\n`;
     }
     prompt += `【家人剛剛說的內容】：\n"${transcribedText}"\n\n`;
     prompt += `【嚴格回覆要求】：
@@ -218,6 +263,12 @@ async function analyzeWithOllama(transcribedText, context, mode = 'analysis') {
 
     if (context) {
       prompt += `【系統先前廣播內容 (/say)】：\n"${context}"\n\n`;
+    }
+    if (historyLines.length > 0) {
+      prompt += `【對話上下文】：\n${historyLines.join('\n')}\n\n`;
+    }
+    if (imagesBase64.length > 0) {
+      prompt += `【現場 CCTV 連拍畫面】：已附上錄音期間擷取的 ${imagesBase64.length} 張畫面。\n\n`;
     }
 
     prompt += `【現場錄音轉寫內容】：\n"${transcribedText}"\n\n`;
@@ -258,6 +309,9 @@ async function analyzeWithOllama(transcribedText, context, mode = 'analysis') {
       temperature
     }
   };
+  if (imagesBase64.length > 0) {
+    primaryPayload.images = imagesBase64;
+  }
 
   try {
     const data = await requestOllamaGenerate(baseUrl, primaryPayload);
@@ -276,6 +330,9 @@ async function analyzeWithOllama(transcribedText, context, mode = 'analysis') {
         temperature
       }
     };
+    if (imagesBase64.length > 0) {
+      fallbackPayload.images = imagesBase64;
+    }
 
     try {
       const retryData = await requestOllamaGenerate(baseUrl, fallbackPayload);
@@ -303,8 +360,14 @@ async function analyzeWithOllama(transcribedText, context, mode = 'analysis') {
       return;
     }
 
-    // 2. 呼叫 Ollama 分析 (帶入廣播上下文與回覆模式)
-    const aiAnalysis = await analyzeWithOllama(transcribedText, contextPrompt, replyMode);
+    // 2. 呼叫 Ollama 分析 (帶入廣播上下文、回覆模式、多輪歷史與視覺圖片)
+    const aiAnalysis = await analyzeWithOllama(
+      transcribedText,
+      contextPrompt,
+      replyMode,
+      conversationHistory,
+      imagePaths
+    );
 
     parentPort.postMessage({
       success: true,

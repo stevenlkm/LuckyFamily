@@ -63,8 +63,23 @@ function processNextAiTask() {
 
   isAiProcessing = true;
   const task = aiQueue.shift();
-  const { bot, chatId, tmpFilePath, contextPrompt, senderMeta, onComplete } =
-    task;
+  const {
+    bot,
+    chatId,
+    tmpFilePath,
+    contextPrompt,
+    senderMeta,
+    onComplete,
+    options = {},
+  } = task;
+  const conversationHistory = Array.isArray(options.conversationHistory)
+    ? options.conversationHistory
+    : [];
+  const imagePaths = Array.isArray(options.imagePaths)
+    ? options.imagePaths
+    : [];
+  const onError =
+    typeof options.onError === "function" ? options.onError : null;
 
   const ollamaHost = process.env.OLLAMA_HOST || "http://localhost:11434";
   const baseOllamaModel = process.env.OLLAMA_MODEL || "gemma4:12b";
@@ -97,6 +112,8 @@ function processNextAiTask() {
       ollamaModel,
       contextPrompt,
       replyMode,
+      conversationHistory,
+      imagePaths,
     },
   });
 
@@ -105,6 +122,13 @@ function processNextAiTask() {
       try {
         fs.unlinkSync(tmpFilePath);
       } catch (e) {}
+    }
+    for (const imgPath of imagePaths) {
+      if (imgPath && fs.existsSync(imgPath)) {
+        try {
+          fs.unlinkSync(imgPath);
+        } catch (e) {}
+      }
     }
     isAiProcessing = false;
     processNextAiTask();
@@ -144,13 +168,23 @@ function processNextAiTask() {
     } else {
       logger.error("RecordSkill", `AI 分析失敗: ${result.error}`);
       await bot.safeSendMessage(chatId, `⚠️ AI 分析失敗：\n${result.error}`);
+      if (onError) {
+        try {
+          await onError(new Error(result.error));
+        } catch (e) {}
+      }
     }
     finishTask();
   });
 
-  worker.on("error", (err) => {
+  worker.on("error", async (err) => {
     logger.error("RecordSkill", "AI Worker 線程發生異常", err);
     bot.safeSendMessage(chatId, `❌ AI 線程發生錯誤: ${err.message}`);
+    if (onError) {
+      try {
+        await onError(err);
+      } catch (e) {}
+    }
     finishTask();
   });
 }
@@ -162,6 +196,7 @@ function enqueueAiTask(
   contextPrompt,
   senderMeta = null,
   onComplete = null,
+  options = {},
 ) {
   aiQueue.push({
     bot,
@@ -170,6 +205,7 @@ function enqueueAiTask(
     contextPrompt,
     senderMeta,
     onComplete,
+    options,
   });
   processNextAiTask();
 }

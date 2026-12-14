@@ -4,6 +4,7 @@ const path = require("path");
 const os = require("os");
 const logger = require("../utils/logger");
 const recordSkill = require("./record");
+const cctvSkill = require("./cctv");
 
 let wakeProc = null;
 let isEnabled = false;
@@ -46,6 +47,43 @@ function isVoiceReplyEnabled() {
     (process.env.WAKEWORD_VOICE_REPLY || "true").trim().toLowerCase() !==
     "false"
   );
+}
+
+function isFollowUpEnabled() {
+  return (
+    (process.env.WAKEWORD_FOLLOWUP_ENABLED || "true").trim().toLowerCase() !==
+    "false"
+  );
+}
+
+function getFollowUpTimeout() {
+  const parsed = parseFloat(process.env.WAKEWORD_FOLLOWUP_TIMEOUT || "5.0");
+  return String(Number.isFinite(parsed) && parsed > 0 ? parsed : 5.0);
+}
+
+function getFollowUpMaxTurns() {
+  const parsed = parseInt(process.env.WAKEWORD_FOLLOWUP_MAX_TURNS || "5", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 5;
+}
+
+function isCctvVisualEnabled() {
+  return (
+    (process.env.WAKEWORD_CCTV_ENABLED || "true").trim().toLowerCase() !==
+    "false"
+  );
+}
+
+function getCctvStreamKey() {
+  return (process.env.WAKEWORD_CCTV_STREAM || "stream2").trim().toLowerCase();
+}
+
+function getHwBufferMs() {
+  const parsed = parseInt(process.env.WAKEWORD_HW_BUFFER_MS || "80", 10);
+  return Number.isFinite(parsed) && parsed >= 20 ? parsed : 80;
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function pickRandomFiller() {
@@ -756,55 +794,119 @@ function startWakeWordListener() {
   });
 }
 
-function playWakeFeedback() {
-  const icqSoundPath = path.join(
-    __dirname,
-    "..",
-    "assets",
-    "sounds",
-    "icq-uh-oh.mp3",
-  );
-  const fallbackChimePath = path.join(
-    __dirname,
-    "..",
-    "assets",
-    "sounds",
-    "chime.mp3",
-  );
-
-  const playFile = (filePath) =>
-    new Promise((resolve) => {
-      let settled = false;
-      let child = null;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(hardTimer);
-        resolve();
-      };
-      const hardTimer = setTimeout(() => {
-        try {
-          if (child) child.kill("SIGKILL");
-        } catch (e) {}
-        finish();
-      }, 5000);
-      child = execFile(
+function playSoundNonBlocking(candidates) {
+  for (const filePath of candidates) {
+    if (filePath && fs.existsSync(filePath)) {
+      execFile(
         "afplay",
         [filePath],
         { timeout: 4000, killSignal: "SIGKILL" },
-        () => finish(),
+        () => {},
       );
-    });
+      return true;
+    }
+  }
+  return false;
+}
 
-  if (fs.existsSync(icqSoundPath)) {
-    return playFile(icqSoundPath);
+function playWakeFeedbackNonBlocking() {
+  const candidates = [
+    "/System/Library/Sounds/Tink.aiff",
+    path.join(__dirname, "..", "assets", "sounds", "chime.mp3"),
+    path.join(__dirname, "..", "assets", "sounds", "icq-uh-oh.mp3"),
+  ];
+  if (!playSoundNonBlocking(candidates)) {
+    const ack =
+      WAKE_ACK_PHRASES[Math.floor(Math.random() * WAKE_ACK_PHRASES.length)];
+    speakLocal(ack).catch(() => {});
   }
-  if (fs.existsSync(fallbackChimePath)) {
-    return playFile(fallbackChimePath);
+}
+
+function playFollowUpChimeNonBlocking() {
+  const candidates = [
+    "/System/Library/Sounds/Pop.aiff",
+    "/System/Library/Sounds/Tink.aiff",
+    path.join(__dirname, "..", "assets", "sounds", "chime.mp3"),
+  ];
+  playSoundNonBlocking(candidates);
+}
+
+function cleanupFiles(filePaths) {
+  if (!Array.isArray(filePaths)) return;
+  for (const p of filePaths) {
+    if (p && fs.existsSync(p)) {
+      try {
+        fs.unlinkSync(p);
+      } catch (e) {}
+    }
   }
-  const ack =
-    WAKE_ACK_PHRASES[Math.floor(Math.random() * WAKE_ACK_PHRASES.length)];
-  return speakLocal(ack);
+}
+
+function startCctvBurstCapture() {
+  if (!isCctvVisualEnabled()) {
+    return { stop: () => [] };
+  }
+
+  const camKey = getCctvStreamKey();
+  const maxFrames = 6;
+  const capturedFrames = [];
+  let stopped = false;
+  let inFlight = false;
+  let activeChild = null;
+  let seq = 0;
+
+  const grabOnce = () => {
+    if (stopped || inFlight) return;
+    inFlight = true;
+    seq += 1;
+    const outPath = path.join(
+      os.tmpdir(),
+      `wake_cctv_${Date.now()}_${seq}.jpg`,
+    );
+    const { child, promise } = cctvSkill.captureBurstFrame(camKey, outPath, 2000);
+    activeChild = child;
+
+    promise.then((ok) => {
+      inFlight = false;
+      activeChild = null;
+      if (stopped) {
+        if (ok && fs.existsSync(outPath)) {
+          try {
+            fs.unlinkSync(outPath);
+          } catch (e) {}
+        }
+        return;
+      }
+      if (ok) {
+        capturedFrames.push(outPath);
+        while (capturedFrames.length > maxFrames) {
+          const oldest = capturedFrames.shift();
+          if (oldest && fs.existsSync(oldest)) {
+            try {
+              fs.unlinkSync(oldest);
+            } catch (e) {}
+          }
+        }
+      }
+    });
+  };
+
+  grabOnce();
+  const timer = setInterval(grabOnce, 1000);
+
+  return {
+    stop: () => {
+      stopped = true;
+      clearInterval(timer);
+      if (activeChild) {
+        try {
+          activeChild.kill("SIGKILL");
+        } catch (e) {}
+        activeChild = null;
+      }
+      return [...capturedFrames];
+    },
+  };
 }
 
 /**
@@ -844,25 +946,25 @@ function runRecordProcess(cmd, args, timeoutMs) {
   });
 }
 
-async function handleWakeWordTriggered(initialCommand = "") {
-  if (!globalBotRef) return;
-  if (isCapturingCommand || isSpeakingReply) {
-    logger.info(
-      "WakeWordSkill",
-      `[DEBUG] 忽略喚醒詞，原因: ${getLockBlockReason()}`,
-    );
-    return;
-  }
+async function captureVoiceTurn({
+  initialCommand = "",
+  isFollowUp = false,
+  followUpTurn = 0,
+  conversationHistory = [],
+} = {}) {
+  if (!globalBotRef || !isEnabled) return;
 
   setCapturingLock(true);
   const resumeDelayMs = parseInt(
     process.env.WAKEWORD_RESUME_DELAY_MS || "500",
     10,
   );
+  let handedOffToAi = false;
+  let cctvBurst = null;
 
   try {
     const trimmedCmd = String(initialCommand || "").trim();
-    if (trimmedCmd) {
+    if (trimmedCmd && !isFollowUp) {
       logger.info("WakeWordSkill", `🎯 擷取喚醒詞後指令: "${trimmedCmd}"`);
     }
 
@@ -883,10 +985,17 @@ async function handleWakeWordTriggered(initialCommand = "") {
       10,
     );
     const silenceStop = process.env.VAD_SILENCE_SECONDS || "2.2";
-    const noSpeechTimeout = process.env.VAD_NO_SPEECH_TIMEOUT || "6.0";
+    const noSpeechTimeout = isFollowUp
+      ? getFollowUpTimeout()
+      : process.env.VAD_NO_SPEECH_TIMEOUT || "6.0";
     const phrase = (process.env.WAKEWORD_PHRASE || "Lucky AI").trim();
 
-    await playWakeFeedback();
+    if (isFollowUp) {
+      playFollowUpChimeNonBlocking();
+    } else {
+      playWakeFeedbackNonBlocking();
+    }
+    await sleepMs(getHwBufferMs());
 
     const tmpFilePath = path.join(os.tmpdir(), `wake_${Date.now()}.m4a`);
     const recExec = getRecordExecutable();
@@ -901,15 +1010,27 @@ async function handleWakeWordTriggered(initialCommand = "") {
     logger.task(
       primaryChatId,
       "wakeword-rec",
-      `開始智能錄製喚醒詞後續語音 (最長 ${maxSeconds} 秒，講完靜音 ${silenceStop} 秒即停)...`,
+      isFollowUp
+        ? `開始第 ${followUpTurn} 輪追問收音 (等待開口 ${noSpeechTimeout} 秒，最長 ${maxSeconds} 秒)...`
+        : `開始智能錄製喚醒詞後續語音 (最長 ${maxSeconds} 秒，講完靜音 ${silenceStop} 秒即停)...`,
     );
 
+    cctvBurst = startCctvBurstCapture();
     const recordTimeoutMs = (maxSeconds + 15) * 1000;
     const { error, stdout, stderr } = await runRecordProcess(
       recExec.cmd,
       spawnArgs,
       recordTimeoutMs,
     );
+    const capturedFrames = cctvBurst ? cctvBurst.stop() : [];
+    cctvBurst = null;
+
+    if (capturedFrames.length > 0) {
+      logger.info(
+        "WakeWordSkill",
+        `📸 錄音期間同步擷取 ${capturedFrames.length} 張 CCTV 視覺關鍵幀`,
+      );
+    }
 
     if (error || !fs.existsSync(tmpFilePath)) {
       const errMsg = (
@@ -920,6 +1041,7 @@ async function handleWakeWordTriggered(initialCommand = "") {
       ).trim();
       logger.error("WakeWordSkill", `喚醒後錄音失敗: ${errMsg}`);
       if (fs.existsSync(tmpFilePath)) fs.unlinkSync(tmpFilePath);
+      cleanupFiles(capturedFrames);
       return;
     }
 
@@ -931,7 +1053,13 @@ async function handleWakeWordTriggered(initialCommand = "") {
 
     if (!stats.hasSpeech && stats.reason === "NO_SPEECH") {
       fs.unlinkSync(tmpFilePath);
-      if (trimmedCmd) {
+      cleanupFiles(capturedFrames);
+      if (isFollowUp) {
+        logger.info(
+          "WakeWordSkill",
+          `🔇 追問待機 ${noSpeechTimeout} 秒無人說話，靜默退出多輪對話並恢復喚醒監聽。`,
+        );
+      } else if (trimmedCmd) {
         logger.info(
           "WakeWordSkill",
           `喚醒後無額外錄音，改為直接發送喚醒詞附帶指令: "${trimmedCmd}"`,
@@ -953,8 +1081,9 @@ async function handleWakeWordTriggered(initialCommand = "") {
     } else if (fileStats.size < 2048) {
       logger.warn("WakeWordSkill", "錄音體積過小，略過處理");
       fs.unlinkSync(tmpFilePath);
+      cleanupFiles(capturedFrames);
     } else {
-      if (isVoiceReplyEnabled()) {
+      if (!isFollowUp && isVoiceReplyEnabled()) {
         const filler = pickRandomFiller();
         logger.info("WakeWordSkill", `🗣️ 現場即時過場回應: "${filler}"`);
         await speakLocal(filler);
@@ -966,7 +1095,9 @@ async function handleWakeWordTriggered(initialCommand = "") {
             targetId,
             tmpFilePath,
             {
-              caption: `🎙️ 【現場語音喚醒：${phrase}】用戶說話錄音 (${actualSecStr})`,
+              caption: isFollowUp
+                ? `🎙️ 【追問對話 第 ${followUpTurn} 輪】用戶說話錄音 (${actualSecStr})`
+                : `🎙️ 【現場語音喚醒：${phrase}】用戶說話錄音 (${actualSecStr})`,
             },
             {
               filename: path.basename(tmpFilePath),
@@ -985,30 +1116,74 @@ async function handleWakeWordTriggered(initialCommand = "") {
       const senderMeta = {
         platform: "Mac Studio 現場咪高風",
         userId: "VoiceWakeWord",
-        displayName: `呼叫「${phrase}」`,
+        displayName: isFollowUp
+          ? `追問第 ${followUpTurn} 輪`
+          : `呼叫「${phrase}」`,
       };
-      const contextPrompt = trimmedCmd
-        ? `現場家人剛剛呼叫了喚醒詞「${phrase}」，緊接識別到的文字指令為：「${trimmedCmd}」。請結合以下後續錄音內容，總結他們的說話內容、意圖或需要協助的事項`
-        : `現場家人剛剛呼叫了喚醒詞「${phrase}」並說出以下內容，請總結他們的說話內容、意圖或需要協助的事項`;
+      const contextPrompt = isFollowUp
+        ? `家人正在與你進行多輪連續對話（第 ${followUpTurn} 輪追問），請結合剛才對話上下文與現場畫面直接簡短回答。`
+        : trimmedCmd
+          ? `現場家人剛剛呼叫了喚醒詞「${phrase}」，緊接識別到的文字指令為：「${trimmedCmd}」。請結合以下後續錄音內容，總結他們的說話內容、意圖或需要協助的事項`
+          : `現場家人剛剛呼叫了喚醒詞「${phrase}」並說出以下內容，請總結他們的說話內容、意圖或需要協助的事項`;
 
-      const onAiComplete = isVoiceReplyEnabled()
+      const voiceReplyActive = isVoiceReplyEnabled();
+      handedOffToAi = voiceReplyActive;
+
+      const onAiComplete = voiceReplyActive
         ? async (aiResult) => {
             const spokenReply = extractSpokenReply(aiResult?.analysis);
-            if (!spokenReply) return;
+            const nextHistory = [
+              ...conversationHistory,
+              {
+                role: "user",
+                content: aiResult?.transcription || "",
+              },
+              {
+                role: "assistant",
+                content: spokenReply || aiResult?.analysis || "",
+              },
+            ].slice(-10);
 
-            setSpeakingLock(true);
-            stopWakeWordListener();
-            try {
+            if (spokenReply) {
+              setSpeakingLock(true);
+              stopWakeWordListener();
+              try {
+                logger.info(
+                  "WakeWordSkill",
+                  `🔊 現場讀出 AI 回覆: "${spokenReply}"`,
+                );
+                await speakLocal(spokenReply);
+              } finally {
+                setSpeakingLock(false);
+              }
+            }
+
+            if (
+              isEnabled &&
+              isFollowUpEnabled() &&
+              followUpTurn < getFollowUpMaxTurns()
+            ) {
+              const nextTurn = followUpTurn + 1;
               logger.info(
                 "WakeWordSkill",
-                `🔊 現場讀出 AI 回覆: "${spokenReply}"`,
+                `💬 自動進入第 ${nextTurn}/${getFollowUpMaxTurns()} 輪追問收音（超時 ${getFollowUpTimeout()} 秒）...`,
               );
-              await speakLocal(spokenReply);
-            } finally {
-              setSpeakingLock(false);
-              if (isEnabled && !isCapturingCommand) {
-                setTimeout(startWakeWordListener, resumeDelayMs);
-              }
+              await captureVoiceTurn({
+                initialCommand: "",
+                isFollowUp: true,
+                followUpTurn: nextTurn,
+                conversationHistory: nextHistory,
+              });
+            } else if (isEnabled && !isCapturingCommand && !isSpeakingReply) {
+              setTimeout(startWakeWordListener, resumeDelayMs);
+            }
+          }
+        : null;
+
+      const onAiError = voiceReplyActive
+        ? () => {
+            if (isEnabled && !isCapturingCommand && !isSpeakingReply) {
+              setTimeout(startWakeWordListener, resumeDelayMs);
             }
           }
         : null;
@@ -1020,16 +1195,43 @@ async function handleWakeWordTriggered(initialCommand = "") {
         contextPrompt,
         senderMeta,
         onAiComplete,
+        {
+          conversationHistory,
+          imagePaths: capturedFrames,
+          onError: onAiError,
+        },
       );
     }
   } catch (err) {
+    if (cctvBurst) {
+      cleanupFiles(cctvBurst.stop());
+      cctvBurst = null;
+    }
     logger.error("WakeWordSkill", `喚醒處理流程異常: ${err.message}`);
   } finally {
     setCapturingLock(false);
-    if (isEnabled && !isSpeakingReply) {
+    if (isEnabled && !isSpeakingReply && !handedOffToAi) {
       setTimeout(startWakeWordListener, resumeDelayMs);
     }
   }
+}
+
+async function handleWakeWordTriggered(initialCommand = "") {
+  if (!globalBotRef) return;
+  if (isCapturingCommand || isSpeakingReply) {
+    logger.info(
+      "WakeWordSkill",
+      `[DEBUG] 忽略喚醒詞，原因: ${getLockBlockReason()}`,
+    );
+    return;
+  }
+
+  await captureVoiceTurn({
+    initialCommand,
+    isFollowUp: false,
+    followUpTurn: 0,
+    conversationHistory: [],
+  });
 }
 
 module.exports = {

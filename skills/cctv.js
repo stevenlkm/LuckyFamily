@@ -52,6 +52,78 @@ function getFfmpegBin() {
 }
 
 /**
+ * 極速擷取單張壓縮 CCTV 畫面（供語音喚醒期間 1fps 連拍使用，設 2s 超時防阻塞）
+ */
+function captureBurstFrame(camKey = "stream2", outPath, timeoutMs = 2000) {
+  const CAMERAS = getCameras();
+  const camInfo = CAMERAS[camKey] || CAMERAS.stream2 || Object.values(CAMERAS)[0];
+  if (!camInfo || !outPath) {
+    return { child: null, promise: Promise.resolve(false) };
+  }
+
+  const ffmpegBin = getFfmpegBin();
+  const rtspTimeoutUs = String(Math.max(1000000, timeoutMs * 1000));
+  const ffmpegArgs = [
+    "-rtsp_transport",
+    "tcp",
+    "-timeout",
+    rtspTimeoutUs,
+    "-y",
+    "-i",
+    camInfo.rtspUrl,
+    "-vframes",
+    "1",
+    "-update",
+    "1",
+    "-vf",
+    "scale=640:-1",
+    "-q:v",
+    "4",
+    outPath,
+  ];
+
+  let child = null;
+  const promise = new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      resolve(ok);
+    };
+
+    const hardTimer = setTimeout(() => {
+      try {
+        if (child) child.kill("SIGKILL");
+      } catch (e) {}
+      finish(false);
+    }, timeoutMs);
+
+    child = execFile(
+      ffmpegBin,
+      ffmpegArgs,
+      { timeout: timeoutMs, killSignal: "SIGKILL" },
+      (error) => {
+        if (error || !fs.existsSync(outPath)) {
+          try {
+            if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+          } catch (e) {}
+          return finish(false);
+        }
+        try {
+          const stat = fs.statSync(outPath);
+          finish(stat.size > 512);
+        } catch (e) {
+          finish(false);
+        }
+      },
+    );
+  });
+
+  return { child, promise };
+}
+
+/**
  * 使用 ffmpeg 抓取 RTSP 即時單張截圖
  */
 function captureRtspSnapshot(bot, chatId, camKey) {
@@ -147,6 +219,8 @@ module.exports = {
   name: "CCTV Camera",
   description: "家居 CCTV 即時畫面抓取",
   getCameras,
+  getFfmpegBin,
+  captureBurstFrame,
   captureRtspSnapshot,
   commands: [
     {
