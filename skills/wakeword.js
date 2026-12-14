@@ -9,10 +9,13 @@ let wakeProc = null;
 let isEnabled = false;
 let isCapturingCommand = false;
 let isSpeakingReply = false;
+let capturingLockSince = 0;
+let speakingLockSince = 0;
 let lastTriggerTime = 0;
 let lastHeartbeatAt = 0;
 let heartbeatWatchdogTimer = null;
 let processRotateTimer = null;
+let stateWatchdogTimer = null;
 let lastFillerIndex = -1;
 let globalBotRef = null;
 let lastHeardSnippet = "(尚未收到聲音)";
@@ -54,9 +57,33 @@ function pickRandomFiller() {
   return NATURAL_FILLER_REPLIES[idx];
 }
 
-function speakLocal(text) {
+function setCapturingLock(locked) {
+  isCapturingCommand = locked;
+  capturingLockSince = locked ? Date.now() : 0;
+}
+
+function setSpeakingLock(locked) {
+  isSpeakingReply = locked;
+  speakingLockSince = locked ? Date.now() : 0;
+}
+
+function getLockBlockReason() {
+  if (!isEnabled) return "isEnabled=false";
+  if (isCapturingCommand) return "isCapturingCommand=true";
+  if (isSpeakingReply) return "isSpeakingReply=true";
+  return "";
+}
+
+function speakLocal(text, timeoutMs = null) {
   const cleanText = String(text || "").trim();
   if (!cleanText) return Promise.resolve();
+
+  const maxWaitMs =
+    timeoutMs ||
+    Math.max(
+      3000,
+      parseInt(process.env.WAKEWORD_SAY_TIMEOUT_MS || "15000", 10) || 15000,
+    );
 
   const hasChinese = /[\u4e00-\u9fff]/.test(cleanText);
   const voice = hasChinese ? "Sin-Ji" : "Samantha";
@@ -73,12 +100,39 @@ function speakLocal(text) {
   args.push(cleanText);
 
   return new Promise((resolve) => {
-    execFile("say", args, { timeout: 60000 }, (err) => {
-      if (err) {
-        logger.warn("WakeWordSkill", `本機語音播放失敗: ${err.message}`);
-      }
+    let settled = false;
+    let child = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
       resolve();
-    });
+    };
+
+    const hardTimer = setTimeout(() => {
+      if (settled) return;
+      logger.warn(
+        "WakeWordSkill",
+        `⚠️ 本機語音播放 (say) 超過 ${maxWaitMs}ms 未結束，強制 SIGKILL 釋放鎖`,
+      );
+      try {
+        if (child) child.kill("SIGKILL");
+      } catch (e) {}
+      finish();
+    }, maxWaitMs);
+
+    child = execFile(
+      "say",
+      args,
+      { timeout: maxWaitMs, killSignal: "SIGKILL" },
+      (err) => {
+        if (err && !settled) {
+          logger.warn("WakeWordSkill", `本機語音播放失敗: ${err.message}`);
+        }
+        finish();
+      },
+    );
   });
 }
 
@@ -319,6 +373,81 @@ function clearProcessRotateTimer() {
   }
 }
 
+function clearStateLockWatchdog() {
+  if (stateWatchdogTimer) {
+    clearInterval(stateWatchdogTimer);
+    stateWatchdogTimer = null;
+  }
+}
+
+function resetStuckStateLocks(source = "WATCHDOG") {
+  const lockTimeoutMs = Math.max(
+    15000,
+    parseInt(process.env.WAKEWORD_STATE_LOCK_TIMEOUT_MS || "60000", 10) ||
+      60000,
+  );
+  const now = Date.now();
+  const stuckCapturing =
+    isCapturingCommand &&
+    capturingLockSince > 0 &&
+    now - capturingLockSince > lockTimeoutMs;
+  const stuckSpeaking =
+    isSpeakingReply &&
+    speakingLockSince > 0 &&
+    now - speakingLockSince > lockTimeoutMs;
+
+  if (!stuckCapturing && !stuckSpeaking) return false;
+
+  const reasons = [];
+  if (stuckCapturing) {
+    reasons.push(
+      `isCapturingCommand=true (${Math.round((now - capturingLockSince) / 1000)}s)`,
+    );
+  }
+  if (stuckSpeaking) {
+    reasons.push(
+      `isSpeakingReply=true (${Math.round((now - speakingLockSince) / 1000)}s)`,
+    );
+  }
+
+  logger.warn(
+    "WakeWordSkill",
+    `⚠️ [STATE_RESET][${source}] 狀態鎖定超過 ${Math.round(lockTimeoutMs / 1000)}s 未釋放 (${reasons.join(", ")})，強制重置所有狀態旗標並重建監聽進程`,
+  );
+  setCapturingLock(false);
+  setSpeakingLock(false);
+  pendingWakeCommand = "";
+  stopWakeWordListener(true);
+  if (isEnabled) {
+    setTimeout(startWakeWordListener, 150);
+  }
+  return true;
+}
+
+function startStateLockWatchdog() {
+  clearStateLockWatchdog();
+  stateWatchdogTimer = setInterval(() => {
+    if (!isEnabled) return;
+    if (resetStuckStateLocks("WATCHDOG_10S")) return;
+
+    if (
+      !isCapturingCommand &&
+      !isSpeakingReply &&
+      !wakeProc &&
+      !(
+        typeof recordSkill.isRecordingActive === "function" &&
+        recordSkill.isRecordingActive()
+      )
+    ) {
+      logger.warn(
+        "WakeWordSkill",
+        "🔄 [STATE_RESET][WATCHDOG_10S] 偵測到待機狀態下監聽進程缺失，自動重建 wakeword_bin...",
+      );
+      startWakeWordListener();
+    }
+  }, 10000);
+}
+
 function killWakeProc(proc) {
   if (!proc) return;
   try {
@@ -394,6 +523,14 @@ function startWakeWordViaTerminalFallback(phrase, execInfo) {
           ? cmdLine.replace("WAKE_COMMAND:", "").trim()
           : wakeMatch.command;
 
+        const blockReason = getLockBlockReason();
+        if (blockReason) {
+          logger.info(
+            "WakeWordSkill",
+            `[DEBUG] 忽略喚醒詞，原因: ${blockReason}`,
+          );
+          return;
+        }
         const cooldownMs = parseInt(
           process.env.WAKEWORD_COOLDOWN_MS || "5000",
           10,
@@ -407,6 +544,11 @@ function startWakeWordViaTerminalFallback(phrase, execInfo) {
           );
           stopWakeWordListener();
           handleWakeWordTriggered(extractedCmd);
+        } else {
+          logger.info(
+            "WakeWordSkill",
+            `[DEBUG] 忽略喚醒詞，原因: cooldown (${now - lastTriggerTime}ms < ${cooldownMs}ms)`,
+          );
         }
       }
     }
@@ -468,6 +610,7 @@ function startWakeWordListener() {
     parseInt(process.env.WAKEWORD_PROCESS_ROTATE_MS || "120000", 10) || 120000,
   );
   processRotateTimer = setTimeout(() => {
+    if (resetStuckStateLocks("PROCESS_ROTATE")) return;
     if (!isEnabled || isCapturingCommand || isSpeakingReply || wakeProc !== proc)
       return;
     logger.info(
@@ -518,6 +661,14 @@ function startWakeWordListener() {
         );
         const wakeMatch = extractWakeCommand(lastHeardSnippet, phrase);
         if (wakeMatch.matched) {
+          const blockReason = getLockBlockReason();
+          if (blockReason) {
+            logger.info(
+              "WakeWordSkill",
+              `[DEBUG] 忽略喚醒詞，原因: ${blockReason}`,
+            );
+            continue;
+          }
           const cooldownMs = parseInt(
             process.env.WAKEWORD_COOLDOWN_MS || "5000",
             10,
@@ -533,15 +684,34 @@ function startWakeWordListener() {
             stopWakeWordListener();
             handleWakeWordTriggered(wakeMatch.command);
             return;
+          } else {
+            logger.info(
+              "WakeWordSkill",
+              `[DEBUG] 忽略喚醒詞，原因: cooldown (${now - lastTriggerTime}ms < ${cooldownMs}ms)`,
+            );
           }
         }
       } else if (line.includes("WAKE_DETECTED")) {
+        const blockReason = getLockBlockReason();
+        if (blockReason) {
+          logger.info(
+            "WakeWordSkill",
+            `[DEBUG] 忽略喚醒詞，原因: ${blockReason}`,
+          );
+          return;
+        }
         const cooldownMs = parseInt(
           process.env.WAKEWORD_COOLDOWN_MS || "5000",
           10,
         );
         const now = Date.now();
-        if (now - lastTriggerTime < cooldownMs) return;
+        if (now - lastTriggerTime < cooldownMs) {
+          logger.info(
+            "WakeWordSkill",
+            `[DEBUG] 忽略喚醒詞，原因: cooldown (${now - lastTriggerTime}ms < ${cooldownMs}ms)`,
+          );
+          return;
+        }
         lastTriggerTime = now;
 
         const rawWakeText = line.replace(/^.*WAKE_DETECTED:/, "").trim();
@@ -604,7 +774,26 @@ function playWakeFeedback() {
 
   const playFile = (filePath) =>
     new Promise((resolve) => {
-      execFile("afplay", [filePath], { timeout: 4000 }, () => resolve());
+      let settled = false;
+      let child = null;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hardTimer);
+        resolve();
+      };
+      const hardTimer = setTimeout(() => {
+        try {
+          if (child) child.kill("SIGKILL");
+        } catch (e) {}
+        finish();
+      }, 5000);
+      child = execFile(
+        "afplay",
+        [filePath],
+        { timeout: 4000, killSignal: "SIGKILL" },
+        () => finish(),
+      );
     });
 
   if (fs.existsSync(icqSoundPath)) {
@@ -621,44 +810,84 @@ function playWakeFeedback() {
 /**
  * 聽到「Lucky AI」後：播放短促提示音或隨機應聲 -> 播完即刻智能人聲偵測錄音 -> 轉發錄音檔與 Ollama 分析
  */
+function runRecordProcess(cmd, args, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let child = null;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      resolve(result);
+    };
+
+    const hardTimer = setTimeout(() => {
+      logger.warn(
+        "WakeWordSkill",
+        `⚠️ 喚醒後錄音超過 ${timeoutMs}ms 未結束，強制 SIGKILL 釋放鎖`,
+      );
+      try {
+        if (child) child.kill("SIGKILL");
+      } catch (e) {}
+      finish({ error: new Error(`錄音超時 (${timeoutMs}ms)`), stdout: "", stderr: "" });
+    }, timeoutMs);
+
+    child = execFile(
+      cmd,
+      args,
+      { timeout: timeoutMs, killSignal: "SIGKILL" },
+      (error, stdout, stderr) => {
+        finish({ error, stdout, stderr });
+      },
+    );
+  });
+}
+
 async function handleWakeWordTriggered(initialCommand = "") {
   if (!globalBotRef) return;
-  isCapturingCommand = true;
-
-  const trimmedCmd = String(initialCommand || "").trim();
-  if (trimmedCmd) {
-    logger.info("WakeWordSkill", `🎯 擷取喚醒詞後指令: "${trimmedCmd}"`);
-  }
-
-  const allowedIds = getAllowedTelegramIds();
-  if (allowedIds.length === 0) {
-    logger.warn(
+  if (isCapturingCommand || isSpeakingReply) {
+    logger.info(
       "WakeWordSkill",
-      "未設定 ALLOWED_TELEGRAM_IDS，無法發送喚醒詞錄音結果。",
+      `[DEBUG] 忽略喚醒詞，原因: ${getLockBlockReason()}`,
     );
-    isCapturingCommand = false;
-    startWakeWordListener();
     return;
   }
 
-  const primaryChatId = allowedIds[0];
-  const maxSeconds = parseInt(
-    process.env.WAKEWORD_MAX_SECONDS ||
-      process.env.WAKEWORD_RECORD_SECONDS ||
-      "45",
-    10,
-  );
-  const silenceStop = process.env.VAD_SILENCE_SECONDS || "2.2";
-  const noSpeechTimeout = process.env.VAD_NO_SPEECH_TIMEOUT || "6.0";
+  setCapturingLock(true);
   const resumeDelayMs = parseInt(
     process.env.WAKEWORD_RESUME_DELAY_MS || "500",
     10,
   );
-  const phrase = (process.env.WAKEWORD_PHRASE || "Lucky AI").trim();
 
-  await playWakeFeedback();
+  try {
+    const trimmedCmd = String(initialCommand || "").trim();
+    if (trimmedCmd) {
+      logger.info("WakeWordSkill", `🎯 擷取喚醒詞後指令: "${trimmedCmd}"`);
+    }
 
-  if (true) {
+    const allowedIds = getAllowedTelegramIds();
+    if (allowedIds.length === 0) {
+      logger.warn(
+        "WakeWordSkill",
+        "未設定 ALLOWED_TELEGRAM_IDS，無法發送喚醒詞錄音結果。",
+      );
+      return;
+    }
+
+    const primaryChatId = allowedIds[0];
+    const maxSeconds = parseInt(
+      process.env.WAKEWORD_MAX_SECONDS ||
+        process.env.WAKEWORD_RECORD_SECONDS ||
+        "45",
+      10,
+    );
+    const silenceStop = process.env.VAD_SILENCE_SECONDS || "2.2";
+    const noSpeechTimeout = process.env.VAD_NO_SPEECH_TIMEOUT || "6.0";
+    const phrase = (process.env.WAKEWORD_PHRASE || "Lucky AI").trim();
+
+    await playWakeFeedback();
+
     const tmpFilePath = path.join(os.tmpdir(), `wake_${Date.now()}.m4a`);
     const recExec = getRecordExecutable();
     const spawnArgs = [
@@ -675,120 +904,123 @@ async function handleWakeWordTriggered(initialCommand = "") {
       `開始智能錄製喚醒詞後續語音 (最長 ${maxSeconds} 秒，講完靜音 ${silenceStop} 秒即停)...`,
     );
 
-    execFile(
+    const recordTimeoutMs = (maxSeconds + 15) * 1000;
+    const { error, stdout, stderr } = await runRecordProcess(
       recExec.cmd,
       spawnArgs,
-      { timeout: (maxSeconds + 15) * 1000 },
-      async (error, stdout, stderr) => {
-        try {
-          if (error || !fs.existsSync(tmpFilePath)) {
-            const errMsg = (
-              stderr ||
-              stdout ||
-              error?.message ||
-              "找不到錄音檔"
-            ).trim();
-            logger.error("WakeWordSkill", `喚醒後錄音失敗: ${errMsg}`);
-            if (fs.existsSync(tmpFilePath)) fs.unlinkSync(tmpFilePath);
-          } else {
-            const stats = recordSkill.parseRecordStats(stdout);
-            const fileStats = fs.statSync(tmpFilePath);
-            const actualSecStr = stats.duration
-              ? `${stats.duration} 秒`
-              : `${maxSeconds} 秒`;
+      recordTimeoutMs,
+    );
 
-            if (!stats.hasSpeech && stats.reason === "NO_SPEECH") {
-              fs.unlinkSync(tmpFilePath);
-              if (trimmedCmd) {
-                logger.info(
-                  "WakeWordSkill",
-                  `喚醒後無額外錄音，改為直接發送喚醒詞附帶指令: "${trimmedCmd}"`,
-                );
-                for (const targetId of allowedIds) {
-                  await globalBotRef
-                    .safeSendMessage(
-                      targetId,
-                      `🎙️ 【現場語音喚醒：${phrase}】\n🗣️ 識別到即時指令：「${trimmedCmd}」`,
-                    )
-                    .catch(() => {});
-                }
-              } else {
-                logger.info(
-                  "WakeWordSkill",
-                  `喚醒後 ${noSpeechTimeout} 秒未偵測到說話，判定為環境誤觸發，已自動恢復監聽。`,
-                );
-              }
-            } else if (fileStats.size < 2048) {
-              logger.warn("WakeWordSkill", "錄音體積過小，略過處理");
-              fs.unlinkSync(tmpFilePath);
-            } else {
-              if (isVoiceReplyEnabled()) {
-                const filler = pickRandomFiller();
-                logger.info("WakeWordSkill", `🗣️ 現場即時過場回應: "${filler}"`);
-                await speakLocal(filler);
-              }
+    if (error || !fs.existsSync(tmpFilePath)) {
+      const errMsg = (
+        stderr ||
+        stdout ||
+        error?.message ||
+        "找不到錄音檔"
+      ).trim();
+      logger.error("WakeWordSkill", `喚醒後錄音失敗: ${errMsg}`);
+      if (fs.existsSync(tmpFilePath)) fs.unlinkSync(tmpFilePath);
+      return;
+    }
 
-              for (const targetId of allowedIds) {
-                await globalBotRef
-                  .sendVoice(targetId, tmpFilePath, {
-                    caption: `🎙️ 【現場語音喚醒：${phrase}】用戶說話錄音 (${actualSecStr})`,
-                  })
-                  .catch((err) => {
-                    logger.error(
-                      "WakeWordSkill",
-                      `傳送喚醒錄音至 [Chat:${targetId}] 失敗`,
-                      err,
-                    );
-                  });
-              }
+    const stats = recordSkill.parseRecordStats(stdout);
+    const fileStats = fs.statSync(tmpFilePath);
+    const actualSecStr = stats.duration
+      ? `${stats.duration} 秒`
+      : `${maxSeconds} 秒`;
 
-              const senderMeta = {
-                platform: "Mac Studio 現場咪高風",
-                userId: "VoiceWakeWord",
-                displayName: `呼叫「${phrase}」`,
-              };
-              const contextPrompt = trimmedCmd
-                ? `現場家人剛剛呼叫了喚醒詞「${phrase}」，緊接識別到的文字指令為：「${trimmedCmd}」。請結合以下後續錄音內容，總結他們的說話內容、意圖或需要協助的事項`
-                : `現場家人剛剛呼叫了喚醒詞「${phrase}」並說出以下內容，請總結他們的說話內容、意圖或需要協助的事項`;
+    if (!stats.hasSpeech && stats.reason === "NO_SPEECH") {
+      fs.unlinkSync(tmpFilePath);
+      if (trimmedCmd) {
+        logger.info(
+          "WakeWordSkill",
+          `喚醒後無額外錄音，改為直接發送喚醒詞附帶指令: "${trimmedCmd}"`,
+        );
+        for (const targetId of allowedIds) {
+          await globalBotRef
+            .safeSendMessage(
+              targetId,
+              `🎙️ 【現場語音喚醒：${phrase}】\n🗣️ 識別到即時指令：「${trimmedCmd}」`,
+            )
+            .catch(() => {});
+        }
+      } else {
+        logger.info(
+          "WakeWordSkill",
+          `喚醒後 ${noSpeechTimeout} 秒未偵測到說話，判定為環境誤觸發，已自動恢復監聽。`,
+        );
+      }
+    } else if (fileStats.size < 2048) {
+      logger.warn("WakeWordSkill", "錄音體積過小，略過處理");
+      fs.unlinkSync(tmpFilePath);
+    } else {
+      if (isVoiceReplyEnabled()) {
+        const filler = pickRandomFiller();
+        logger.info("WakeWordSkill", `🗣️ 現場即時過場回應: "${filler}"`);
+        await speakLocal(filler);
+      }
 
-              const onAiComplete = isVoiceReplyEnabled()
-                ? async (aiResult) => {
-                    const spokenReply = extractSpokenReply(aiResult?.analysis);
-                    if (!spokenReply) return;
+      for (const targetId of allowedIds) {
+        await globalBotRef
+          .sendVoice(targetId, tmpFilePath, {
+            caption: `🎙️ 【現場語音喚醒：${phrase}】用戶說話錄音 (${actualSecStr})`,
+          })
+          .catch((err) => {
+            logger.error(
+              "WakeWordSkill",
+              `傳送喚醒錄音至 [Chat:${targetId}] 失敗`,
+              err,
+            );
+          });
+      }
 
-                    isSpeakingReply = true;
-                    stopWakeWordListener();
-                    try {
-                      logger.info(
-                        "WakeWordSkill",
-                        `🔊 現場讀出 AI 回覆: "${spokenReply}"`,
-                      );
-                      await speakLocal(spokenReply);
-                    } finally {
-                      isSpeakingReply = false;
-                      if (isEnabled && !isCapturingCommand) {
-                        setTimeout(startWakeWordListener, resumeDelayMs);
-                      }
-                    }
-                  }
-                : null;
+      const senderMeta = {
+        platform: "Mac Studio 現場咪高風",
+        userId: "VoiceWakeWord",
+        displayName: `呼叫「${phrase}」`,
+      };
+      const contextPrompt = trimmedCmd
+        ? `現場家人剛剛呼叫了喚醒詞「${phrase}」，緊接識別到的文字指令為：「${trimmedCmd}」。請結合以下後續錄音內容，總結他們的說話內容、意圖或需要協助的事項`
+        : `現場家人剛剛呼叫了喚醒詞「${phrase}」並說出以下內容，請總結他們的說話內容、意圖或需要協助的事項`;
 
-              recordSkill.enqueueAiTask(
-                globalBotRef,
-                primaryChatId,
-                tmpFilePath,
-                contextPrompt,
-                senderMeta,
-                onAiComplete,
+      const onAiComplete = isVoiceReplyEnabled()
+        ? async (aiResult) => {
+            const spokenReply = extractSpokenReply(aiResult?.analysis);
+            if (!spokenReply) return;
+
+            setSpeakingLock(true);
+            stopWakeWordListener();
+            try {
+              logger.info(
+                "WakeWordSkill",
+                `🔊 現場讀出 AI 回覆: "${spokenReply}"`,
               );
+              await speakLocal(spokenReply);
+            } finally {
+              setSpeakingLock(false);
+              if (isEnabled && !isCapturingCommand) {
+                setTimeout(startWakeWordListener, resumeDelayMs);
+              }
             }
           }
-        } finally {
-          isCapturingCommand = false;
-          setTimeout(startWakeWordListener, resumeDelayMs);
-        }
-      },
-    );
+        : null;
+
+      recordSkill.enqueueAiTask(
+        globalBotRef,
+        primaryChatId,
+        tmpFilePath,
+        contextPrompt,
+        senderMeta,
+        onAiComplete,
+      );
+    }
+  } catch (err) {
+    logger.error("WakeWordSkill", `喚醒處理流程異常: ${err.message}`);
+  } finally {
+    setCapturingLock(false);
+    if (isEnabled && !isSpeakingReply) {
+      setTimeout(startWakeWordListener, resumeDelayMs);
+    }
   }
 }
 
@@ -800,6 +1032,7 @@ module.exports = {
     isEnabled =
       (process.env.WAKEWORD_ENABLED || "true").toLowerCase() === "true";
     if (isEnabled) {
+      startStateLockWatchdog();
       setTimeout(startWakeWordListener, 3000);
     }
   },
@@ -816,6 +1049,9 @@ module.exports = {
 
         if (action === "on") {
           isEnabled = true;
+          setCapturingLock(false);
+          setSpeakingLock(false);
+          startStateLockWatchdog();
           startWakeWordListener();
           return bot.safeSendMessage(
             chatId,
@@ -825,6 +1061,9 @@ module.exports = {
 
         if (action === "off") {
           isEnabled = false;
+          setCapturingLock(false);
+          setSpeakingLock(false);
+          clearStateLockWatchdog();
           stopWakeWordListener(true);
           return bot.safeSendMessage(
             chatId,

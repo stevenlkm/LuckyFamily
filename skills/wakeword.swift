@@ -304,75 +304,96 @@ func rebuildAndStartPipeline(reason: String) {
         }
     }
 
-    let micName = getDefaultInputDeviceName()
-    let engine = AVAudioEngine()
-    let inputNode = engine.inputNode
-    let recordingFormat = inputNode.outputFormat(forBus: 0)
+    let maxStartRetries = 3
+    var startedEngine: AVAudioEngine? = nil
+    var activeMicName = getDefaultInputDeviceName()
+    var lastStartErrorMsg = ""
 
-    guard recordingFormat.sampleRate > 0 else {
-        if !hasStartedOnce {
-            fputs("ERROR: No valid microphone input device detected (\(micName))\n", stderr)
-            exit(1)
+    for attempt in 0...maxStartRetries {
+        if attempt > 0 {
+            fputs("WARN: AudioEngine/Mic not ready, retrying (\(attempt)/\(maxStartRetries)) after 300ms...\n", stderr)
+            Thread.sleep(forTimeInterval: 0.3)
         }
-        schedulePipelineRebuild(delaySec: errorRetryDelaySec, reason: "MIC_FORMAT_RETRY")
-        return
-    }
 
-    inputNode.installTap(onBus: 0, bufferSize: micBufferSize, format: recordingFormat) { buffer, _ in
-        lastAudioBufferTime = Date()
+        let micName = getDefaultInputDeviceName()
+        activeMicName = micName
+        let engine = AVAudioEngine()
+        let inputNode = engine.inputNode
+        let recordingFormat = inputNode.outputFormat(forBus: 0)
 
-        // 計算即時音量峰值與 RMS，並依 WAKEWORD_INPUT_GAIN 進行安全增益放大
-        var maxVal: Float = 0.0
-        var sumSquares: Float = 0.0
-        let frameLength = Int(buffer.frameLength)
-        let channelCount = Int(buffer.format.channelCount)
+        guard recordingFormat.sampleRate > 0 else {
+            lastStartErrorMsg = "No valid microphone input device detected (\(micName))"
+            engine.stop()
+            engine.reset()
+            continue
+        }
 
-        if let floatData = buffer.floatChannelData, frameLength > 0 {
-            for ch in 0..<channelCount {
-                let samples = floatData[ch]
-                for i in 0..<frameLength {
-                    var sample = samples[i]
-                    if inputGain != 1.0 {
-                        sample = max(-1.0, min(1.0, sample * inputGain))
-                        samples[i] = sample
-                    }
-                    if ch == 0 {
-                        let absVal = abs(sample)
-                        if absVal > maxVal { maxVal = absVal }
-                        sumSquares += sample * sample
+        inputNode.installTap(onBus: 0, bufferSize: micBufferSize, format: recordingFormat) { buffer, _ in
+            lastAudioBufferTime = Date()
+
+            // 計算即時音量峰值與 RMS，並依 WAKEWORD_INPUT_GAIN 進行安全增益放大
+            var maxVal: Float = 0.0
+            var sumSquares: Float = 0.0
+            let frameLength = Int(buffer.frameLength)
+            let channelCount = Int(buffer.format.channelCount)
+
+            if let floatData = buffer.floatChannelData, frameLength > 0 {
+                for ch in 0..<channelCount {
+                    let samples = floatData[ch]
+                    for i in 0..<frameLength {
+                        var sample = samples[i]
+                        if inputGain != 1.0 {
+                            sample = max(-1.0, min(1.0, sample * inputGain))
+                            samples[i] = sample
+                        }
+                        if ch == 0 {
+                            let absVal = abs(sample)
+                            if absVal > maxVal { maxVal = absVal }
+                            sumSquares += sample * sample
+                        }
                     }
                 }
             }
+
+            let rms = frameLength > 0 ? sqrt(sumSquares / Float(frameLength)) : 0.0
+            currentRms = rms
+            if rms > 0.0 {
+                lastNonZeroRmsTime = Date()
+            }
+            if rmsThreshold <= 0.0 || rms >= rmsThreshold {
+                recognitionRequest?.append(buffer)
+            }
+            if maxVal > currentPeak { currentPeak = maxVal }
+
+            let now = Date()
+            if now.timeIntervalSince(lastPeakPrintTime) >= 2.0 {
+                print(String(format: "PEAK:%.4f", currentPeak))
+                currentPeak = 0.0
+                lastPeakPrintTime = now
+            }
         }
 
-        let rms = frameLength > 0 ? sqrt(sumSquares / Float(frameLength)) : 0.0
-        currentRms = rms
-        if rms > 0.0 {
-            lastNonZeroRmsTime = Date()
-        }
-        if rmsThreshold <= 0.0 || rms >= rmsThreshold {
-            recognitionRequest?.append(buffer)
-        }
-        if maxVal > currentPeak { currentPeak = maxVal }
-
-        let now = Date()
-        if now.timeIntervalSince(lastPeakPrintTime) >= 2.0 {
-            print(String(format: "PEAK:%.4f", currentPeak))
-            currentPeak = 0.0
-            lastPeakPrintTime = now
+        do {
+            engine.prepare()
+            try engine.start()
+            startedEngine = engine
+            break
+        } catch {
+            lastStartErrorMsg = "AudioEngine failed to start: \(error.localizedDescription)"
+            inputNode.removeTap(onBus: 0)
+            engine.stop()
+            engine.reset()
         }
     }
 
-    do {
-        engine.prepare()
-        try engine.start()
+    if let engine = startedEngine {
         audioEngine = engine
         lastAudioBufferTime = Date()
         lastNonZeroRmsTime = Date()
 
-        if !hasStartedOnce || micName != lastReportedMicName {
-            print("MIC_DEVICE:\(micName)")
-            lastReportedMicName = micName
+        if !hasStartedOnce || activeMicName != lastReportedMicName {
+            print("MIC_DEVICE:\(activeMicName)")
+            lastReportedMicName = activeMicName
         }
         if !hasStartedOnce {
             print("RECOGNITION_MODE:\(onDeviceSupported ? "ON_DEVICE" : "ONLINE")")
@@ -380,9 +401,9 @@ func rebuildAndStartPipeline(reason: String) {
             hasStartedOnce = true
         }
         startListeningCycle()
-    } catch {
+    } else {
         if !hasStartedOnce {
-            fputs("ERROR: AudioEngine failed to start: \(error.localizedDescription)\n", stderr)
+            fputs("ERROR: \(lastStartErrorMsg)\n", stderr)
             exit(1)
         }
         teardownAudioPipeline()
