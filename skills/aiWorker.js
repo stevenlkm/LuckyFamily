@@ -233,6 +233,17 @@ async function analyzeWithOllama(
   imgPaths = []
 ) {
   const imagesBase64 = loadImagesAsBase64(imgPaths);
+  const hasDualImage =
+    Array.isArray(imgPaths) &&
+    imgPaths.some(
+      (p) =>
+        typeof p === 'string' &&
+        fs.existsSync(p) &&
+        path.basename(p).includes('_dual_')
+    );
+  const dualHint = hasDualImage
+    ? '附圖為現場雙鏡頭畫面（左側為廣角全景，右側為追蹤特寫），請結合畫面回答。'
+    : '';
   const historyLines = Array.isArray(history)
     ? history
         .filter((item) => item && item.content)
@@ -251,7 +262,7 @@ async function analyzeWithOllama(
       prompt += `【剛才對話上下文（請延續脈絡回答）】：\n${historyLines.join('\n')}\n\n`;
     }
     if (imagesBase64.length > 0) {
-      prompt += `【現場 CCTV 視覺畫面】：已附上家人說話期間每秒擷取的 ${imagesBase64.length} 張連續畫面（由早到晚排列）。如家人的問題涉及現場環境、手上物品、人物動態等，請直接根據畫面如實回答。\n\n`;
+      prompt += `【現場 CCTV 視覺畫面】：已附上家人說話期間每秒擷取的 ${imagesBase64.length} 張連續畫面（由早到晚排列）。${dualHint}如家人的問題涉及現場環境、手上物品、人物動態等，請直接根據畫面如實回答。\n\n`;
     }
     prompt += `【家人剛剛說的內容】：\n"${transcribedText}"\n\n`;
     prompt += `【嚴格回覆要求】：
@@ -268,7 +279,7 @@ async function analyzeWithOllama(
       prompt += `【對話上下文】：\n${historyLines.join('\n')}\n\n`;
     }
     if (imagesBase64.length > 0) {
-      prompt += `【現場 CCTV 連拍畫面】：已附上錄音期間擷取的 ${imagesBase64.length} 張畫面。\n\n`;
+      prompt += `【現場 CCTV 連拍畫面】：已附上錄音期間擷取的 ${imagesBase64.length} 張畫面。${dualHint}\n\n`;
     }
 
     prompt += `【現場錄音轉寫內容】：\n"${transcribedText}"\n\n`;

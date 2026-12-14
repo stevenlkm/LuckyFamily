@@ -73,8 +73,17 @@ function isCctvVisualEnabled() {
   );
 }
 
-function getCctvStreamKey() {
-  return (process.env.WAKEWORD_CCTV_STREAM || "stream2").trim().toLowerCase();
+function getCctvStreamKeys() {
+  const raw = (
+    process.env.WAKEWORD_CCTV_STREAMS ||
+    process.env.WAKEWORD_CCTV_STREAM ||
+    "stream2,stream7"
+  ).trim();
+  const keys = raw
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return keys.length > 0 ? keys : ["stream2", "stream7"];
 }
 
 function getHwBufferMs() {
@@ -847,7 +856,7 @@ function startCctvBurstCapture() {
     return { stop: () => [] };
   }
 
-  const camKey = getCctvStreamKey();
+  const camKeys = getCctvStreamKeys();
   const maxFrames = 6;
   const capturedFrames = [];
   let stopped = false;
@@ -859,14 +868,18 @@ function startCctvBurstCapture() {
     if (stopped || inFlight) return;
     inFlight = true;
     seq += 1;
-    const outPath = path.join(
-      os.tmpdir(),
-      `wake_cctv_${Date.now()}_${seq}.jpg`,
+    const baseTs = Date.now();
+    const outPath = path.join(os.tmpdir(), `wake_cctv_${baseTs}_${seq}.jpg`);
+    const { child, promise } = cctvSkill.captureDualBurstFrame(
+      camKeys,
+      outPath,
+      2000,
     );
-    const { child, promise } = cctvSkill.captureBurstFrame(camKey, outPath, 2000);
     activeChild = child;
 
-    promise.then((ok) => {
+    promise.then((res) => {
+      const ok = Boolean(res && res.ok);
+      const isDual = Boolean(res && res.isDual);
       inFlight = false;
       activeChild = null;
       if (stopped) {
@@ -877,8 +890,19 @@ function startCctvBurstCapture() {
         }
         return;
       }
-      if (ok) {
-        capturedFrames.push(outPath);
+      if (ok && fs.existsSync(outPath)) {
+        let finalPath = outPath;
+        if (isDual) {
+          const dualPath = path.join(
+            os.tmpdir(),
+            `wake_cctv_dual_${baseTs}_${seq}.jpg`,
+          );
+          try {
+            fs.renameSync(outPath, dualPath);
+            finalPath = dualPath;
+          } catch (e) {}
+        }
+        capturedFrames.push(finalPath);
         while (capturedFrames.length > maxFrames) {
           const oldest = capturedFrames.shift();
           if (oldest && fs.existsSync(oldest)) {

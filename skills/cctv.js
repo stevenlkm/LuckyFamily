@@ -124,6 +124,165 @@ function captureBurstFrame(camKey = "stream2", outPath, timeoutMs = 2000) {
 }
 
 /**
+ * 並行擷取多鏡頭畫面並橫向拼接為單張雙鏡對照圖（左＝第1鏡頭，右＝第2鏡頭）；
+ * 若其中一個鏡頭超時失敗，則安全降級保留成功的那一張。
+ */
+function captureDualBurstFrame(
+  camKeys = ["stream2", "stream7"],
+  outPath,
+  timeoutMs = 2000,
+) {
+  const keys = Array.isArray(camKeys)
+    ? camKeys.map((k) => String(k || "").trim().toLowerCase()).filter(Boolean)
+    : String(camKeys || "")
+        .split(",")
+        .map((k) => k.trim().toLowerCase())
+        .filter(Boolean);
+
+  if (keys.length === 0 || !outPath) {
+    return {
+      child: null,
+      promise: Promise.resolve({ ok: false, isDual: false }),
+    };
+  }
+
+  if (keys.length === 1) {
+    const single = captureBurstFrame(keys[0], outPath, timeoutMs);
+    return {
+      child: single.child,
+      promise: single.promise.then((ok) => ({ ok, isDual: false })),
+    };
+  }
+
+  const targetKeys = keys.slice(0, 2);
+  const tmpPaths = targetKeys.map((_, idx) => `${outPath}.cam${idx}.jpg`);
+  const activeChildren = new Set();
+  let aborted = false;
+
+  const cleanupTemps = () => {
+    for (const p of tmpPaths) {
+      try {
+        if (fs.existsSync(p)) fs.unlinkSync(p);
+      } catch (e) {}
+    }
+  };
+
+  const controller = {
+    kill: (signal = "SIGKILL") => {
+      aborted = true;
+      for (const c of activeChildren) {
+        try {
+          if (c) c.kill(signal);
+        } catch (e) {}
+      }
+      activeChildren.clear();
+      cleanupTemps();
+    },
+  };
+
+  const jobs = targetKeys.map((key, idx) => {
+    const { child, promise } = captureBurstFrame(key, tmpPaths[idx], timeoutMs);
+    if (child) activeChildren.add(child);
+    return promise.then((ok) => {
+      if (child) activeChildren.delete(child);
+      return ok ? tmpPaths[idx] : null;
+    });
+  });
+
+  const promise = Promise.all(jobs).then((results) => {
+    const validPaths = results.filter((p) => p && fs.existsSync(p));
+    if (aborted || validPaths.length === 0) {
+      cleanupTemps();
+      return { ok: false, isDual: false };
+    }
+
+    if (validPaths.length === 1) {
+      try {
+        fs.renameSync(validPaths[0], outPath);
+        cleanupTemps();
+        return { ok: true, isDual: false };
+      } catch (e) {
+        cleanupTemps();
+        return { ok: false, isDual: false };
+      }
+    }
+
+    const ffmpegBin = getFfmpegBin();
+    const mergeArgs = [
+      "-y",
+      "-i",
+      validPaths[0],
+      "-i",
+      validPaths[1],
+      "-filter_complex",
+      "[0:v][1:v]hstack=inputs=2[v]",
+      "-map",
+      "[v]",
+      "-q:v",
+      "4",
+      outPath,
+    ];
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let mergeChild = null;
+      const mergeTimeoutMs = Math.max(2000, timeoutMs);
+
+      const finishMerge = (res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(mergeTimer);
+        if (mergeChild) activeChildren.delete(mergeChild);
+        cleanupTemps();
+        resolve(res);
+      };
+
+      const fallbackSingle = () => {
+        try {
+          if (!aborted && fs.existsSync(validPaths[0])) {
+            fs.renameSync(validPaths[0], outPath);
+            return finishMerge({ ok: true, isDual: false });
+          }
+        } catch (e) {}
+        finishMerge({ ok: false, isDual: false });
+      };
+
+      const mergeTimer = setTimeout(() => {
+        try {
+          if (mergeChild) mergeChild.kill("SIGKILL");
+        } catch (e) {}
+        fallbackSingle();
+      }, mergeTimeoutMs);
+
+      mergeChild = execFile(
+        ffmpegBin,
+        mergeArgs,
+        { timeout: mergeTimeoutMs, killSignal: "SIGKILL" },
+        (error) => {
+          if (aborted) {
+            try {
+              if (fs.existsSync(outPath)) fs.unlinkSync(outPath);
+            } catch (e) {}
+            return finishMerge({ ok: false, isDual: false });
+          }
+          if (!error && fs.existsSync(outPath)) {
+            try {
+              if (fs.statSync(outPath).size > 512) {
+                return finishMerge({ ok: true, isDual: true });
+              }
+            } catch (e) {}
+          }
+          fallbackSingle();
+        },
+      );
+      activeChildren.add(mergeChild);
+    });
+  });
+
+  return { child: controller, promise };
+}
+
+/**
  * 使用 ffmpeg 抓取 RTSP 即時單張截圖
  */
 function captureRtspSnapshot(bot, chatId, camKey) {
@@ -221,6 +380,7 @@ module.exports = {
   getCameras,
   getFfmpegBin,
   captureBurstFrame,
+  captureDualBurstFrame,
   captureRtspSnapshot,
   commands: [
     {
