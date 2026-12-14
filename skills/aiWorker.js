@@ -89,13 +89,26 @@ async function analyzeWithOllama(transcribedText, context, mode = 'analysis') {
 [根據上下文脈絡提供 1-2 個建議的回應語句或應對行動]`;
   }
 
+  const ollamaThink =
+    String(process.env.OLLAMA_THINK || 'false').trim().toLowerCase() === 'true';
+  const keepAlive = (process.env.OLLAMA_KEEP_ALIVE || '30m').trim() || '30m';
+  const numPredict =
+    mode === 'voice_reply'
+      ? parseInt(process.env.OLLAMA_VOICE_NUM_PREDICT || '256', 10) || 256
+      : parseInt(process.env.OLLAMA_NUM_PREDICT || '1024', 10) || 1024;
+
   const response = await fetch(`${ollamaHost}/api/generate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       model: ollamaModel,
       prompt: prompt,
-      stream: false
+      stream: false,
+      think: ollamaThink,
+      keep_alive: keepAlive,
+      options: {
+        num_predict: numPredict
+      }
     })
   });
 

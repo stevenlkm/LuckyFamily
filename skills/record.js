@@ -67,7 +67,14 @@ function processNextAiTask() {
     task;
 
   const ollamaHost = process.env.OLLAMA_HOST || "http://localhost:11434";
-  const ollamaModel = process.env.OLLAMA_MODEL || "gemma4:12b";
+  const baseOllamaModel = process.env.OLLAMA_MODEL || "gemma4:12b";
+  const isVoiceReply =
+    typeof onComplete === "function" ||
+    (senderMeta && senderMeta.userId === "VoiceWakeWord");
+  const replyMode = isVoiceReply ? "voice_reply" : "analysis";
+  const ollamaModel = isVoiceReply
+    ? (process.env.OLLAMA_VOICE_MODEL || "").trim() || baseOllamaModel
+    : baseOllamaModel;
   const workerPath = path.join(__dirname, "aiWorker.js");
 
   logger.task(
@@ -82,11 +89,6 @@ function processNextAiTask() {
     `🤖 正在執行 Ollama (\`${ollamaModel}\`) 對話脈絡分析${remainingMsg}...`,
     { parse_mode: "Markdown" },
   );
-
-  const isVoiceReply =
-    typeof onComplete === "function" ||
-    (senderMeta && senderMeta.userId === "VoiceWakeWord");
-  const replyMode = isVoiceReply ? "voice_reply" : "analysis";
 
   const worker = new Worker(workerPath, {
     workerData: {
@@ -269,9 +271,17 @@ function executeRecord(bot, msg, maxSeconds, contextPrompt, senderMeta = null) {
               `📤 錄音完成（共 ${actualSecStr}，${reasonLabel}），正在傳送語音...`,
             );
 
-            await bot.sendVoice(chatId, tmpFilePath, {
-              caption: `🎙️ Mac Studio 智能現場錄音 (${actualSecStr})`,
-            });
+            await bot.sendVoice(
+              chatId,
+              tmpFilePath,
+              {
+                caption: `🎙️ Mac Studio 智能現場錄音 (${actualSecStr})`,
+              },
+              {
+                filename: path.basename(tmpFilePath),
+                contentType: "audio/mp4",
+              },
+            );
 
             enqueueAiTask(bot, chatId, tmpFilePath, contextPrompt, senderMeta);
           }

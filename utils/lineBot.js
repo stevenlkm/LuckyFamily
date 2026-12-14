@@ -330,9 +330,17 @@ function createLineBotAdapter(tgBot, replyState) {
 
       for (const tgId of allowedTgIds) {
         tgBot
-          .sendVoice(tgId, tmpAudio, {
-            caption: `🎙️ [Line 請求轉發] ${stripMarkdown(options.caption || "現場環境錄音")}`,
-          })
+          .sendVoice(
+            tgId,
+            tmpAudio,
+            {
+              caption: `🎙️ [Line 請求轉發] ${stripMarkdown(options.caption || "現場環境錄音")}`,
+            },
+            {
+              filename: path.basename(tmpAudio),
+              contentType: "audio/mp4",
+            },
+          )
           .catch(() => {});
       }
     }

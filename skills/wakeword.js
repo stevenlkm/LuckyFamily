@@ -962,9 +962,17 @@ async function handleWakeWordTriggered(initialCommand = "") {
 
       for (const targetId of allowedIds) {
         await globalBotRef
-          .sendVoice(targetId, tmpFilePath, {
-            caption: `🎙️ 【現場語音喚醒：${phrase}】用戶說話錄音 (${actualSecStr})`,
-          })
+          .sendVoice(
+            targetId,
+            tmpFilePath,
+            {
+              caption: `🎙️ 【現場語音喚醒：${phrase}】用戶說話錄音 (${actualSecStr})`,
+            },
+            {
+              filename: path.basename(tmpFilePath),
+              contentType: "audio/mp4",
+            },
+          )
           .catch((err) => {
             logger.error(
               "WakeWordSkill",
