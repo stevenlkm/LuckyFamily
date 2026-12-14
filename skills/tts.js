@@ -825,8 +825,8 @@ module.exports = {
     },
     {
       cmd: "repeat",
-      desc: "重複廣播上一次語句並啟動現場錄音，支援 1/2/4/8/16 房間組合（如 `/repeat 8`、`/repeat 10`，不帶數字套用 DEFAULT_SAY_MASK，別名: /rep）",
-      regex: /^\/(repeat|rep)(?:\s*(\d+))?$/i,
+      desc: "重複廣播上一次語句並啟動現場錄音，支援 1/2/4/8/16 房間組合（如 `/repeat8`、`/repeat 8`、`/rep8`，不帶數字套用 DEFAULT_SAY_MASK，別名: /rep）",
+      regex: /^\/(repeat|rep)(?:\s*(\d+))?\s*$/i,
       handler: (bot, msg, match) => {
         const chatId = msg.chat.id;
         const lineMode = isLinePlatform(msg);
@@ -846,7 +846,7 @@ module.exports = {
         if (!lastSpokenText) {
           return bot.safeSendMessage(
             chatId,
-            "⚠️ 目前沒有可重複嘅上一次廣播紀錄。\n💡 用法：`/repeat` 或 `/repeat <1/2/4/8/16組合>`（如 `/repeat 8`、`/repeat 10`）",
+            "⚠️ 目前沒有可重複嘅上一次廣播紀錄。\n💡 用法：`/repeat` 或 `/repeat<組合>`（如 `/repeat8`、`/repeat 8`、`/rep8`）",
             lineMode ? {} : { parse_mode: "Markdown" },
           );
         }
