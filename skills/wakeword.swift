@@ -186,8 +186,10 @@ var isRestartScheduled = false
 var hasStartedOnce = false
 var lastReportedMicName = ""
 var currentPeak: Float = 0.0
+var currentRms: Float = 0.0
 var lastPeakPrintTime = Date()
 var lastAudioBufferTime = Date()
+var heartbeatTimer: Timer?
 
 func teardownAudioPipeline() {
     recognitionRequest?.endAudio()
@@ -209,6 +211,8 @@ func stopEngineAndExit(code: Int32) {
     restartTimer = nil
     watchdogTimer?.invalidate()
     watchdogTimer = nil
+    heartbeatTimer?.invalidate()
+    heartbeatTimer = nil
     teardownAudioPipeline()
     exit(code)
 }
@@ -330,6 +334,7 @@ func rebuildAndStartPipeline(reason: String) {
         }
 
         let rms = frameLength > 0 ? sqrt(sumSquares / Float(frameLength)) : 0.0
+        currentRms = rms
         if rmsThreshold <= 0.0 || rms >= rmsThreshold {
             recognitionRequest?.append(buffer)
         }
@@ -372,16 +377,22 @@ rebuildAndStartPipeline(reason: "INITIAL_START")
 
 restartTimer = Timer.scheduledTimer(withTimeInterval: restartIntervalSec, repeats: true) { _ in
     if !isDetected {
-        print("HEARTBEAT")
         rebuildAndStartPipeline(reason: "SCHEDULED_RESTART")
     }
 }
 
-// Audio Tap Watchdog：每 3 秒檢查一次麥克風音訊流是否掛起（超過 5 秒無 buffer 則強制重建）
-watchdogTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { _ in
+// 每 10 秒輸出高頻心跳與當前 RMS，供 Node.js 父進程看門狗監控
+heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { _ in
+    if !isDetected {
+        print(String(format: "HEARTBEAT:rms=%.4f", currentRms))
+    }
+}
+
+// Audio Tap Watchdog：每 2 秒檢查一次麥克風音訊流，若連續 5 秒無音訊幀直接 exit(1) 交由 Node.js 秒速拉起全新進程
+watchdogTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { _ in
     if !isDetected && Date().timeIntervalSince(lastAudioBufferTime) > 5.0 {
-        print("WATCHDOG_RESTART")
-        rebuildAndStartPipeline(reason: "WATCHDOG_RESTART")
+        fputs("ERROR: Audio tap stalled (>5s without audio frames), exiting for clean respawn\n", stderr)
+        stopEngineAndExit(code: 1)
     }
 }
 

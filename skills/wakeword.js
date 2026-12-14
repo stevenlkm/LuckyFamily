@@ -12,6 +12,7 @@ let isSpeakingReply = false;
 let lastTriggerTime = 0;
 let lastHeartbeatAt = 0;
 let heartbeatWatchdogTimer = null;
+let processRotateTimer = null;
 let lastFillerIndex = -1;
 let globalBotRef = null;
 let lastHeardSnippet = "(尚未收到聲音)";
@@ -284,15 +285,37 @@ function clearHeartbeatWatchdog() {
   }
 }
 
-function stopWakeWordListener() {
-  clearHeartbeatWatchdog();
-  if (wakeProc) {
-    try {
-      wakeProc.kill("SIGKILL");
-    } catch (e) {}
-    wakeProc = null;
+function clearProcessRotateTimer() {
+  if (processRotateTimer) {
+    clearTimeout(processRotateTimer);
+    processRotateTimer = null;
   }
-  exec("pkill -f wakeword_bin", () => {});
+}
+
+function killWakeProc(proc) {
+  if (!proc) return;
+  try {
+    if (proc.pid) {
+      process.kill(-proc.pid, "SIGKILL");
+    }
+  } catch (e) {
+    try {
+      proc.kill("SIGKILL");
+    } catch (e2) {}
+  }
+}
+
+function stopWakeWordListener(cleanupOrphans = false) {
+  clearHeartbeatWatchdog();
+  clearProcessRotateTimer();
+  if (wakeProc) {
+    const proc = wakeProc;
+    wakeProc = null;
+    killWakeProc(proc);
+  }
+  if (cleanupOrphans) {
+    exec("pkill -f wakeword_bin", () => {});
+  }
 }
 
 function startWakeWordViaTerminalFallback(phrase, execInfo) {
@@ -385,30 +408,55 @@ function startWakeWordListener() {
 
   let tccDenied = false;
   lastHeartbeatAt = Date.now();
-  wakeProc = spawn(execInfo.cmd, spawnArgs);
+  const useCaffeinate = process.platform === "darwin";
+  const spawnCmd = useCaffeinate ? "caffeinate" : execInfo.cmd;
+  const finalArgs = useCaffeinate
+    ? ["-i", "-s", execInfo.cmd, ...spawnArgs]
+    : spawnArgs;
+  const proc = spawn(spawnCmd, finalArgs, { detached: true });
+  wakeProc = proc;
 
   clearHeartbeatWatchdog();
+  clearProcessRotateTimer();
+
   const watchdogMs = Math.max(
-    30000,
-    parseInt(process.env.WAKEWORD_WATCHDOG_MS || "120000", 10) || 120000,
+    15000,
+    parseInt(process.env.WAKEWORD_WATCHDOG_MS || "25000", 10) || 25000,
   );
   heartbeatWatchdogTimer = setInterval(() => {
-    if (!isEnabled || isCapturingCommand || isSpeakingReply || !wakeProc) return;
+    if (!isEnabled || isCapturingCommand || isSpeakingReply || wakeProc !== proc)
+      return;
     if (Date.now() - lastHeartbeatAt > watchdogMs) {
       logger.warn(
         "WakeWordSkill",
-        `⚠️ 喚醒監聽進程超過 ${watchdogMs}ms 無心跳輸出，強制重啟 wakeword_bin...`,
+        `⚠️ [WATCHDOG_RESPAWN] 喚醒監聽進程超過 ${watchdogMs}ms 無 stdout 輸出，強制 kill 重啟 wakeword_bin...`,
       );
       stopWakeWordListener();
-      setTimeout(startWakeWordListener, 1000);
+      setTimeout(startWakeWordListener, 50);
     }
-  }, 15000);
+  }, 5000);
 
-  wakeProc.stdout.on("data", (data) => {
+  const rotateMs = Math.max(
+    30000,
+    parseInt(process.env.WAKEWORD_PROCESS_ROTATE_MS || "180000", 10) || 180000,
+  );
+  processRotateTimer = setTimeout(() => {
+    if (!isEnabled || isCapturingCommand || isSpeakingReply || wakeProc !== proc)
+      return;
+    logger.info(
+      "WakeWordSkill",
+      `🔄 定期進程輪替 (Idle 待機滿 ${Math.round(rotateMs / 1000)}s)，無縫重建全新 wakeword_bin 進程...`,
+    );
+    stopWakeWordListener();
+    setTimeout(startWakeWordListener, 30);
+  }, rotateMs);
+
+  proc.stdout.on("data", (data) => {
+    if (wakeProc !== proc) return;
     lastHeartbeatAt = Date.now();
-    const lines = data.toString().trim().split("\n");
+    const lines = data.toString().trim().split(/\r?\n/);
     for (const line of lines) {
-      if (line === "HEARTBEAT") {
+      if (line === "HEARTBEAT" || line.startsWith("HEARTBEAT:")) {
         continue;
       } else if (line === "WATCHDOG_RESTART") {
         logger.warn(
@@ -479,7 +527,8 @@ function startWakeWordListener() {
     }
   });
 
-  wakeProc.stderr.on("data", (data) => {
+  proc.stderr.on("data", (data) => {
+    if (wakeProc !== proc) return;
     const errText = data.toString().trim();
     if (errText) {
       logger.error("WakeWordSkill", `喚醒詞監聽異常: ${errText}`);
@@ -492,14 +541,16 @@ function startWakeWordListener() {
     }
   });
 
-  wakeProc.on("close", () => {
+  proc.on("close", () => {
+    if (wakeProc !== proc) return;
     clearHeartbeatWatchdog();
+    clearProcessRotateTimer();
     wakeProc = null;
     if (isEnabled && !isCapturingCommand && !isSpeakingReply) {
       if (tccDenied) {
         startWakeWordViaTerminalFallback(phrase, execInfo);
       } else {
-        setTimeout(startWakeWordListener, 3000);
+        setTimeout(startWakeWordListener, 300);
       }
     }
   });
@@ -738,7 +789,7 @@ module.exports = {
 
         if (action === "off") {
           isEnabled = false;
-          stopWakeWordListener();
+          stopWakeWordListener(true);
           return bot.safeSendMessage(
             chatId,
             `🔇 已關閉「${phrase}」現場語音喚醒監聽。`,
