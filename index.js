@@ -16,7 +16,14 @@ if (!token) {
   process.exit(1);
 }
 
-const bot = new TelegramBot(token, { polling: true });
+const bot = new TelegramBot(token, {
+  polling: true,
+  request: {
+    agentOptions: {
+      keepAlive: false,
+    },
+  },
+});
 const loadedSkills = [];
 
 process.on("uncaughtException", (err) => {
@@ -27,12 +34,58 @@ process.on("unhandledRejection", (reason) => {
   logger.error("System", "未處理的 Rejection (unhandledRejection)", reason);
 });
 
-bot.safeSendMessage = async function (chatId, text, options = {}) {
-  try {
-    if (typeof text === "string" && text.includes("Mac 行事曆智能時間提示")) {
-      lineBot.pushToLineAdmins(text).catch(() => {});
+const TRANSIENT_NET_CODES = new Set([
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "ESOCKETTIMEDOUT",
+  "EAI_AGAIN",
+]);
+
+function isTransientNetworkError(err) {
+  if (!err) return false;
+  const code = err.code || err.cause?.code || "";
+  const name = err.name || err.cause?.name || "";
+  const msg = err.message || "";
+  if (TRANSIENT_NET_CODES.has(code) || name === "AggregateError") return true;
+  if (
+    /ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|EAI_AGAIN|AggregateError|socket hang up/i.test(
+      msg,
+    )
+  ) {
+    return true;
+  }
+  if (Array.isArray(err.errors)) {
+    return err.errors.some(isTransientNetworkError);
+  }
+  return false;
+}
+
+async function sendMessageWithRetry(chatId, text, options = {}) {
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await bot.sendMessage(chatId, text, options);
+    } catch (err) {
+      if (attempt < maxAttempts && isTransientNetworkError(err)) {
+        const delayMs = 600 * Math.pow(2, attempt - 1);
+        logger.warn(
+          "TelegramBot",
+          `發送訊息遭遇網絡瞬斷 (${err.code || err.name || err.message})，${delayMs}ms 後進行第 ${attempt + 1}/${maxAttempts} 次重試 [Chat:${chatId}]`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw err;
     }
-    return await bot.sendMessage(chatId, text, options);
+  }
+}
+
+bot.safeSendMessage = async function (chatId, text, options = {}) {
+  if (typeof text === "string" && text.includes("Mac 行事曆智能時間提示")) {
+    lineBot.pushToLineAdmins(text).catch(() => {});
+  }
+  try {
+    return await sendMessageWithRetry(chatId, text, options);
   } catch (err) {
     if (err.message && err.message.includes("can't parse entities")) {
       logger.warn(
@@ -41,7 +94,7 @@ bot.safeSendMessage = async function (chatId, text, options = {}) {
       );
       const plainOptions = { ...options };
       delete plainOptions.parse_mode;
-      return await bot.sendMessage(chatId, text, plainOptions);
+      return await sendMessageWithRetry(chatId, text, plainOptions);
     }
     logger.error("TelegramBot", `發送訊息失敗 [Chat:${chatId}]`, err);
     throw err;

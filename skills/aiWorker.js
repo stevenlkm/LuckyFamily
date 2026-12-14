@@ -222,6 +222,19 @@ function loadImagesAsBase64(pathsList) {
   return images;
 }
 
+function sampleImagePaths(pathsList, maxCount) {
+  if (!Array.isArray(pathsList) || pathsList.length <= maxCount) return pathsList;
+  if (maxCount <= 0) return [];
+  if (maxCount === 1) return [pathsList[0]];
+  const sampled = [];
+  const lastIdx = pathsList.length - 1;
+  for (let i = 0; i < maxCount; i++) {
+    const idx = Math.round((i * lastIdx) / (maxCount - 1));
+    sampled.push(pathsList[idx]);
+  }
+  return sampled;
+}
+
 /**
  * 第二階段：呼叫本地 Ollama API 結合廣播上下文、多輪對話歷史與視覺連拍畫面進行分析
  */
@@ -232,15 +245,18 @@ async function analyzeWithOllama(
   history = [],
   imgPaths = []
 ) {
-  const imagesBase64 = loadImagesAsBase64(imgPaths);
-  const hasDualImage =
-    Array.isArray(imgPaths) &&
-    imgPaths.some(
-      (p) =>
-        typeof p === 'string' &&
-        fs.existsSync(p) &&
-        path.basename(p).includes('_dual_')
-    );
+  const validPaths = Array.isArray(imgPaths)
+    ? imgPaths.filter((p) => typeof p === 'string' && p.trim() && fs.existsSync(p))
+    : [];
+  const rawVoiceMax = Number(process.env.OLLAMA_VOICE_MAX_IMAGES ?? 3);
+  const voiceMaxImages =
+    Number.isFinite(rawVoiceMax) && rawVoiceMax > 0 ? Math.floor(rawVoiceMax) : 3;
+  const effectivePaths =
+    mode === 'voice_reply' && validPaths.length > voiceMaxImages
+      ? sampleImagePaths(validPaths, voiceMaxImages)
+      : validPaths;
+  const imagesBase64 = loadImagesAsBase64(effectivePaths);
+  const hasDualImage = effectivePaths.some((p) => path.basename(p).includes('_dual_'));
   const dualHint = hasDualImage
     ? '附圖為現場雙鏡頭畫面（左側為廣角全景，右側為追蹤特寫），請結合畫面回答。'
     : '';
