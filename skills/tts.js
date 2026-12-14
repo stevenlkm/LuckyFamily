@@ -247,6 +247,186 @@ function playLocalAudio(filePath) {
   });
 }
 
+function synthesizeSayAiff(voice, textToSay, rate = null, outPath) {
+  return new Promise((resolve, reject) => {
+    const runSay = (useVoice) => {
+      const sayArgs = [];
+      if (useVoice) sayArgs.push("-v", useVoice);
+      if (rate && !isNaN(rate) && rate > 0) sayArgs.push("-r", String(rate));
+      sayArgs.push("-o", outPath, textToSay);
+
+      execFile("say", sayArgs, (sayErr) => {
+        if (sayErr && useVoice) {
+          return runSay(null);
+        }
+        if (sayErr) return reject(sayErr);
+        resolve(outPath);
+      });
+    };
+    runSay(voice);
+  });
+}
+
+function synthesizeBilingualCastMp3(zhAiff, enAiff, outMp3, pauseSec = 0.4) {
+  return new Promise((resolve) => {
+    const inputs = [];
+    if (zhAiff) inputs.push("-i", zhAiff);
+    if (enAiff) inputs.push("-i", enAiff);
+
+    let ffArgs;
+    if (zhAiff && enAiff) {
+      ffArgs = [
+        "-y",
+        ...inputs,
+        "-f",
+        "lavfi",
+        "-t",
+        String(pauseSec),
+        "-i",
+        "anullsrc=r=44100:cl=mono",
+        "-filter_complex",
+        "[0:a]aresample=44100,aformat=channel_layouts=mono[a0];[1:a]aresample=44100,aformat=channel_layouts=mono[a1];[a0][2:a][a1]concat=n=3:v=0:a=1[out]",
+        "-map",
+        "[out]",
+        "-ar",
+        "44100",
+        "-ac",
+        "1",
+        "-b:a",
+        "128k",
+        outMp3,
+      ];
+    } else {
+      ffArgs = [
+        "-y",
+        ...inputs,
+        "-ar",
+        "44100",
+        "-ac",
+        "1",
+        "-b:a",
+        "128k",
+        outMp3,
+      ];
+    }
+
+    execFile("ffmpeg", ffArgs, (ffErr) => {
+      if (ffErr) {
+        logger.warn("TtsSkill", `雙語 Cast 音訊合併失敗: ${ffErr.message}`);
+        return resolve(null);
+      }
+      resolve(outMp3);
+    });
+  });
+}
+
+/**
+ * 雙語語音播報：先廣東話 (Sin-Ji)、停頓 0.4 秒後再讀英文 (Samantha)，支援本機與 Google Cast
+ */
+async function speakBilingual(zhText, enText, options = {}) {
+  const cleanZh = String(zhText || "").trim();
+  const cleanEn = String(enText || "").trim();
+  if (!cleanZh && !cleanEn) return;
+
+  const pauseMs = options.pauseMs !== undefined ? options.pauseMs : 400;
+  const defaultMask = parseInt(
+    process.env.CALENDAR_VOICE_MASK || process.env.DEFAULT_SAY_MASK || "1",
+    10,
+  );
+  const targetMask =
+    options.mask !== undefined && options.mask !== null && !isNaN(options.mask)
+      ? options.mask
+      : defaultMask;
+
+  const { playLocal, castDevices } = resolveTargetsByBitmask(targetMask);
+  if (!playLocal && castDevices.length === 0) return;
+
+  const uid = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+  const zhAiff = cleanZh ? path.join(os.tmpdir(), `bi_zh_${uid}.aiff`) : null;
+  const enAiff = cleanEn ? path.join(os.tmpdir(), `bi_en_${uid}.aiff`) : null;
+  const castMp3 = path.join(os.tmpdir(), `bi_cast_${uid}.mp3`);
+
+  const cleanup = () => {
+    [zhAiff, enAiff, castMp3].forEach((f) => {
+      if (f && fs.existsSync(f)) {
+        try {
+          fs.unlinkSync(f);
+        } catch (e) {}
+      }
+    });
+  };
+
+  try {
+    const zhRate = process.env.TTS_ZH_RATE
+      ? parseInt(process.env.TTS_ZH_RATE, 10)
+      : null;
+    const enRate = parseInt(process.env.TTS_EN_RATE || "145", 10);
+
+    if (zhAiff) {
+      await synthesizeSayAiff("Sin-Ji", cleanZh, zhRate, zhAiff);
+    }
+    if (enAiff) {
+      await synthesizeSayAiff("Samantha", cleanEn, enRate, enAiff);
+    }
+
+    let finalCastPath = null;
+    if (googleCast && castDevices.length > 0) {
+      finalCastPath = await synthesizeBilingualCastMp3(
+        zhAiff,
+        enAiff,
+        castMp3,
+        pauseMs / 1000,
+      );
+    }
+
+    const playLocalSequential = async () => {
+      if (zhAiff) await playLocalAudio(zhAiff);
+      if (zhAiff && enAiff && pauseMs > 0) await sleep(pauseMs);
+      if (enAiff) await playLocalAudio(enAiff);
+    };
+
+    const hasCastTargets = Boolean(
+      googleCast && finalCastPath && castDevices.length > 0,
+    );
+
+    if (hasCastTargets && playLocal) {
+      let resolveReadySignal;
+      const readyBarrier = new Promise((resolve) => {
+        resolveReadySignal = resolve;
+      });
+
+      const castPromise = googleCast
+        .broadcastAudioToGoogleCast(
+          finalCastPath,
+          "audio/mpeg",
+          () => resolveReadySignal(),
+          castDevices,
+        )
+        .catch((err) => {
+          logger.warn("TtsSkill", `雙語 Google Cast 投射異常: ${err.message}`);
+          resolveReadySignal();
+          return { broadcasted: 0 };
+        });
+
+      await readyBarrier;
+      const syncDelayMs = parseInt(process.env.CAST_SYNC_DELAY_MS || "250", 10);
+      if (syncDelayMs > 0) await sleep(syncDelayMs);
+
+      await Promise.allSettled([playLocalSequential(), castPromise]);
+    } else if (hasCastTargets && !playLocal) {
+      await googleCast
+        .broadcastAudioToGoogleCast(finalCastPath, "audio/mpeg", null, castDevices)
+        .catch((err) => {
+          logger.warn("TtsSkill", `雙語指定房間 Cast 投射異常: ${err.message}`);
+        });
+    } else if (playLocal) {
+      await playLocalSequential();
+    }
+  } finally {
+    setTimeout(cleanup, 3000);
+  }
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function broadcastText(bot, msg, textToSay, customMask = null) {
@@ -531,6 +711,7 @@ module.exports = {
   name: "TTS Broadcast",
   description: "Mac 本地與 Google Cast Bitmask 分區語音廣播",
   broadcastText,
+  speakBilingual,
   clearPendingLineSay,
   /**
    * 供主訊息路由在非指令文字訊息時檢查是否處於 LINE /say 等待輸入狀態

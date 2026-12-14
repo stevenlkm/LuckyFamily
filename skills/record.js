@@ -83,12 +83,18 @@ function processNextAiTask() {
     { parse_mode: "Markdown" },
   );
 
+  const isVoiceReply =
+    typeof onComplete === "function" ||
+    (senderMeta && senderMeta.userId === "VoiceWakeWord");
+  const replyMode = isVoiceReply ? "voice_reply" : "analysis";
+
   const worker = new Worker(workerPath, {
     workerData: {
       filePath: tmpFilePath,
       ollamaHost,
       ollamaModel,
       contextPrompt,
+      replyMode,
     },
   });
 

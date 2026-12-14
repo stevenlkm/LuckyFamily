@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 
-const { filePath, ollamaHost, ollamaModel, contextPrompt } = workerData;
+const { filePath, ollamaHost, ollamaModel, contextPrompt, replyMode } = workerData;
 
 /**
  * 自動尋找 macOS 上 whisper 執行檔路徑或退回指令
@@ -59,21 +59,35 @@ function transcribeAudio(audioPath) {
 /**
  * 第二階段：呼叫本地 Ollama API 結合廣播上下文進行對話脈絡分析
  */
-async function analyzeWithOllama(transcribedText, context) {
-  let prompt = `你是一個廣東話/英文家居智能語音助手。請分析以下現場對話與錄音轉寫文字：\n\n`;
+async function analyzeWithOllama(transcribedText, context, mode = 'analysis') {
+  let prompt = '';
 
-  if (context) {
-    prompt += `【系統先前廣播內容 (/say)】：\n"${context}"\n\n`;
-  }
+  if (mode === 'voice_reply') {
+    prompt = `你是「Lucky AI」家居智能管家。現場家人剛剛透過咪高風對你說話，請直接以「自然口語第一人稱管家」身分簡短回答。\n\n`;
+    if (context) {
+      prompt += `【喚醒情境】：${context}\n\n`;
+    }
+    prompt += `【家人剛剛說的內容】：\n"${transcribedText}"\n\n`;
+    prompt += `【嚴格回覆要求】：
+1. 直接以第一人稱口語（廣東話為主，若對方講英文則用英文）回答問題或回應請求。
+2. 嚴禁輸出分析報告格式、標題（如「對話總結」、「建議回應」）、免責聲明、Markdown 符號或「1. ... 2. ...」選項清單。
+3. 字數嚴格控制在 1 至 2 句精簡口語之內，適合直接經喇叭讀出。`;
+  } else {
+    prompt = `你是一個廣東話/英文家居智能語音助手。請分析以下現場對話與錄音轉寫文字：\n\n`;
 
-  prompt += `【現場錄音轉寫內容】：\n"${transcribedText}"\n\n`;
+    if (context) {
+      prompt += `【系統先前廣播內容 (/say)】：\n"${context}"\n\n`;
+    }
 
-  prompt += `請結合系統廣播與現場回應，以繁體中文/廣東話提供以下格式的回應：
+    prompt += `【現場錄音轉寫內容】：\n"${transcribedText}"\n\n`;
+
+    prompt += `請結合系統廣播與現場回應，以繁體中文/廣東話提供以下格式的回應：
 🗣️ **對話總結（廣播與現場回應）：**
 [結合系統廣播內容與現場回應進行精簡總結]
 
 💡 **建議回應/下一步行動：**
 [根據上下文脈絡提供 1-2 個建議的回應語句或應對行動]`;
+  }
 
   const response = await fetch(`${ollamaHost}/api/generate`, {
     method: 'POST',
@@ -109,8 +123,8 @@ async function analyzeWithOllama(transcribedText, context) {
       return;
     }
 
-    // 2. 呼叫 Ollama 分析 (帶入廣播上下文)
-    const aiAnalysis = await analyzeWithOllama(transcribedText, contextPrompt);
+    // 2. 呼叫 Ollama 分析 (帶入廣播上下文與回覆模式)
+    const aiAnalysis = await analyzeWithOllama(transcribedText, contextPrompt, replyMode);
 
     parentPort.postMessage({
       success: true,

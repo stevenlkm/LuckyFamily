@@ -86,12 +86,37 @@ function extractSpokenReply(analysisText) {
   let text = String(analysisText || "").trim();
   if (!text) return "";
 
-  // 移除常見報告標題行與 Emoji 標籤，保留核心回答內容
+  // 防呆解析 1：若模型仍輸出「建議回應/下一步行動」，優先截取該區塊
+  const suggestMatch = text.match(
+    /(?:💡\s*)?\*{0,2}(?:建議回應(?:\/下一步行動)?|建議回覆)\*{0,2}[：:]\s*([\s\S]*)$/i,
+  );
+  if (suggestMatch && suggestMatch[1] && suggestMatch[1].trim()) {
+    text = suggestMatch[1].trim();
+  }
+
+  // 防呆解析 2：若包含 1. xxx / 2. xxx 清單，只截取第 1 個建議並去除引號與前綴
+  const firstOptionMatch = text.match(
+    /(?:^|\n)\s*1[\.、\)]\s*([\s\S]+?)(?=\n\s*2[\.、\)]|\n\s*$|$)/,
+  );
+  if (firstOptionMatch && firstOptionMatch[1]) {
+    let firstOpt = firstOptionMatch[1].trim();
+    const quotedMatch = firstOpt.match(/[「"“]([^」"”]{2,})[」"”]/);
+    if (quotedMatch && quotedMatch[1]) {
+      firstOpt = quotedMatch[1].trim();
+    } else {
+      firstOpt = firstOpt.replace(/^[^：:\n]{1,12}[：:]\s*/, "").trim();
+    }
+    if (firstOpt) {
+      text = firstOpt;
+    }
+  }
+
+  // 移除殘留報告標題、Markdown 標記與 Emoji
   text = text
     .replace(/🗣️\s*\*{0,2}對話總結[^：\n]*[：:]\*{0,2}\s*/g, "")
-    .replace(/💡\s*\*{0,2}建議回應\/?下一步行動[^：\n]*[：:]\*{0,2}\s*/g, "建議：")
+    .replace(/💡\s*\*{0,2}建議回應\/?下一步行動[^：\n]*[：:]\*{0,2}\s*/g, "")
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/[*_`#>~|]/g, "")
+    .replace(/[*_`#>~|「」]/g, "")
     .replace(/^\s*[-•]\s+/gm, "")
     .replace(/[\u{1F300}-\u{1FAFF}]/gu, "")
     .replace(/\r?\n+/g, "。")

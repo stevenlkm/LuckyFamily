@@ -1,13 +1,43 @@
 const { execFile, exec } = require("child_process");
 const { Worker } = require("worker_threads");
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const logger = require("../utils/logger");
+const redisClient = require("../utils/redisClient");
+const ttsSkill = require("./tts");
 
+const REDIS_REMIND_TTL_SEC = 172800; // 48 小時
 const notifiedEvents = new Set();
 let lastMorningBriefDate = null;
 let schedulerStarted = false;
+
+function buildEventRedisKey(ev, hkDateStr) {
+  const rawIdentity = `${ev.id || ""}|${ev.title || ""}|${ev.startISO || ev.startTime || hkDateStr}`;
+  const hash = crypto.createHash("sha1").update(rawIdentity).digest("hex").slice(0, 16);
+  return `luckyfamily:cal:reminded:${hash}`;
+}
+
+function buildFallbackBilingualVoice(mode, events) {
+  const titles = events.map((e) => e.title).filter(Boolean);
+  const zhTitles = titles.join("、") || "預定行程";
+  const enTitles = titles.join(", ") || "scheduled event";
+  const remindMins = process.env.CALENDAR_REMIND_MINS || "30";
+
+  if (mode === "upcoming") {
+    const minLeft = events[0]?.minutesUntilStart ?? remindMins;
+    return {
+      voiceZh: `溫馨提示，仲有${minLeft}分鐘就開始行事曆行程：${zhTitles}。`,
+      voiceEn: `Reminder. Your calendar event ${enTitles} will start in ${minLeft} minutes.`,
+    };
+  }
+
+  return {
+    voiceZh: `早晨，今日行事曆共有${events.length}個行程，包括：${zhTitles}。`,
+    voiceEn: `Good morning. You have ${events.length} calendar events today: ${enTitles}.`,
+  };
+}
 
 function getCalendarExecutable() {
   const binPath = path.join(__dirname, "calendar_bin");
@@ -133,11 +163,17 @@ function runCalendarAiWorker(
         parse_mode: "Markdown",
       });
 
-      if (triggerVoice && mode === "upcoming" && events.length > 0) {
-        const titles = events.map((e) => e.title).join("同埋");
-        const remindMins = process.env.CALENDAR_REMIND_MINS || "30";
-        const voiceText = `溫馨提示，仲有${remindMins}分鐘就係行事曆行程：${titles}`;
-        execFile("say", ["-v", "Sin-Ji", voiceText], () => {});
+      if (triggerVoice && events.length > 0) {
+        const fallback = buildFallbackBilingualVoice(mode, events);
+        const voiceZh = result.voiceZh || fallback.voiceZh;
+        const voiceEn = result.voiceEn || fallback.voiceEn;
+        logger.info(
+          "CalendarSkill",
+          `🔊 雙語語音提醒 (Sin-Ji -> 0.4s -> Samantha): "${voiceZh}" | "${voiceEn}"`,
+        );
+        ttsSkill.speakBilingual(voiceZh, voiceEn, { pauseMs: 400 }).catch((vErr) => {
+          logger.warn("CalendarSkill", `雙語語音播報異常: ${vErr.message}`);
+        });
       }
     } else {
       logger.error("CalendarSkill", `Ollama 行事曆分析失敗: ${result.error}`);
@@ -159,6 +195,7 @@ async function checkAndAnalyzeCalendar(
   chatId,
   customCalName = null,
   hoursAhead = 24,
+  triggerVoice = false,
 ) {
   const calendarName = customCalName || process.env.CALENDAR_NAME || "all";
   const ollamaModel = process.env.OLLAMA_MODEL || "gemma4:12b";
@@ -182,7 +219,7 @@ async function checkAndAnalyzeCalendar(
       `🤖 已讀取到 ${events.length} 個行程，正交由 Ollama (\`${ollamaModel}\`) 進行智能時間分析...`,
       { parse_mode: "Markdown" },
     );
-    runCalendarAiWorker(bot, chatId, "summary", calendarName, events, false);
+    runCalendarAiWorker(bot, chatId, "summary", calendarName, events, triggerVoice);
   } catch (err) {
     logger.error("CalendarSkill", "讀取 Mac 行事曆失敗", err);
     bot.safeSendMessage(
@@ -243,27 +280,43 @@ function startBackgroundScheduler(bot) {
         hkTimeStr === morningBriefTime &&
         lastMorningBriefDate !== hkDateStr
       ) {
+        const briefRedisKey = `luckyfamily:cal:morning_brief:${hkDateStr}`;
+        const alreadySentBrief = await redisClient.get(briefRedisKey);
         lastMorningBriefDate = hkDateStr;
-        logger.info("CalendarSkill", `觸發每日晨早行事曆簡報 (${hkTimeStr})`);
-        await checkAndAnalyzeCalendar(bot, primaryChatId, calendarName, 24);
+        if (!alreadySentBrief) {
+          await redisClient.set(briefRedisKey, "1", REDIS_REMIND_TTL_SEC);
+          logger.info("CalendarSkill", `觸發每日晨早行事曆簡報 (${hkTimeStr})`);
+          await checkAndAnalyzeCalendar(
+            bot,
+            primaryChatId,
+            calendarName,
+            24,
+            enableVoiceAlert,
+          );
+        }
       }
 
       const events = await fetchCalendarEvents(calendarName, 2);
       const upcomingToNotify = [];
 
-      events.forEach((ev) => {
-        if (ev.isAllDay) return;
+      for (const ev of events) {
+        if (ev.isAllDay) continue;
 
-        const uniqueKey = `${ev.id}_${hkDateStr}`;
-        if (
-          ev.minutesUntilStart > 0 &&
-          ev.minutesUntilStart <= remindMins &&
-          !notifiedEvents.has(uniqueKey)
-        ) {
-          notifiedEvents.add(uniqueKey);
+        if (ev.minutesUntilStart > 0 && ev.minutesUntilStart <= remindMins) {
+          const redisKey = buildEventRedisKey(ev, hkDateStr);
+          if (notifiedEvents.has(redisKey)) continue;
+
+          const alreadyReminded = await redisClient.get(redisKey);
+          if (alreadyReminded) {
+            notifiedEvents.add(redisKey);
+            continue;
+          }
+
+          notifiedEvents.add(redisKey);
+          await redisClient.set(redisKey, "1", REDIS_REMIND_TTL_SEC);
           upcomingToNotify.push(ev);
         }
-      });
+      }
 
       if (upcomingToNotify.length > 0) {
         logger.info(
