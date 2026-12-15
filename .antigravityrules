@@ -1,0 +1,14 @@
+# CORE RULES (EXTREME TOKEN SAVING & PRODUCTION SAFETY)
+1. **Language**: MUST reply concisely in **Traditional Chinese / Cantonese (繁體中文/廣東話)**. Zero fluff. Do NOT echo full files in chat—apply edits directly to disk and only summarize modified files/logic briefly.
+2. **Production Safety**: Treat codebase as LIVE Production. Read target files BEFORE editing (`index.js`, `utils/lineBot.js`, `utils/lineRichMenu.js`, `skills/*.js`, `config/*.json`). Minimize blast radius; preserve existing exports, custom PNG renderer, and Telegram compatibility.
+3. **Mandatory SemVer Bump (`package.json` -> `"version": "x.y.z"`) on EVERY change**:
+   - `x` (+1, reset `y=0, z=0`): Structural / architectural changes.
+   - `y` (+1, reset `z=0`): Module / feature additions or removals.
+   - `z` (+1): Bug fixes, tweaks, or standard modifications.
+4. **Mandatory Git Commit & Push Format**:
+   After verifying syntax (`node -c`), stage changes, bump `package.json`, commit, and `git push` using EXACTLY this bilingual format:
+   ```text
+   Release Version: x.y.z
+
+   [Prefix] [File Path]: [中文簡述] - [詳細改動說明]
+   [Prefix] [File Path]: [English Summary] - [Detailed explanation in English]

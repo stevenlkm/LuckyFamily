@@ -1,0 +1,12 @@
+node_modules/
+public/bootstrap*/
+public/font-awesome/
+public/pace/
+public/jsgrid/
+public/jquery.bootgrid/
+public/images/
+public/fonts/
+*.map
+*.min.js
+*.min.css
+implementation_plan.md
