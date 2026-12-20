@@ -3,6 +3,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const logger = require("../utils/logger");
+const quietMode = require("../utils/quietMode");
 const recordSkill = require("./record");
 const cctvSkill = require("./cctv");
 
@@ -122,6 +123,10 @@ function getLockBlockReason() {
 }
 
 function speakLocal(text, timeoutMs = null) {
+  if (quietMode.isQuietActive()) {
+    logger.info("WakeWordSkill", "[QUIET_MODE] 靜音模式/時段中，已跳過本機語音回覆");
+    return Promise.resolve();
+  }
   const cleanText = String(text || "").trim();
   if (!cleanText) return Promise.resolve();
 
@@ -247,7 +252,6 @@ const LUCKY_VARIANTS = [
   "laki",
   "la ki",
   "la key",
-  "luckily",
   "樂奇",
   "拉奇",
   "六奇",
@@ -264,26 +268,23 @@ const AI_VARIANTS = [
   "a.i",
   "a i",
   "ai",
+  "a.1.",
+  "a.1",
+  "a 1",
+  "a1",
   "eye",
   "ay",
   "ei",
-  "hi",
-  "hey",
-  "i",
   "愛",
   "哀",
-  "矮",
   "唉",
-  "阿",
   "哎",
   "挨",
   "艾",
 ];
 
 function isRequireAIEnabled() {
-  return (
-    (process.env.WAKEWORD_REQUIRE_AI || "true").trim().toLowerCase() !== "false"
-  );
+  return true;
 }
 
 function escapeRegExp(str) {
@@ -302,11 +303,10 @@ function buildPartPattern(part, boundaryStart, boundaryEnd) {
 }
 
 function buildWakeRegexes(phrase = "lucky ai") {
-  const requireAI = isRequireAIEnabled();
   const extra = (process.env.WAKEWORD_EXTRA_VARIANTS || "")
     .split(",")
     .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
+    .filter((s) => Boolean(s) && s !== "lucky");
 
   const luckyGroup = [...LUCKY_VARIANTS]
     .sort((a, b) => b.length - a.length)
@@ -318,20 +318,13 @@ function buildWakeRegexes(phrase = "lucky ai") {
     .join("|");
 
   const regexes = [
+    /\blucky\s*(?:a\s*\.?\s*i\.?|a\.?1\.?)\b/i,
     new RegExp(`(?:${luckyGroup})[\\s\\p{P}]*(?:${aiGroup})`, "iu"),
   ];
 
-  if (!requireAI) {
-    const luckyOnlyGroup = [...LUCKY_VARIANTS]
-      .sort((a, b) => b.length - a.length)
-      .map((p) => buildPartPattern(p, true, true))
-      .join("|");
-    regexes.push(new RegExp(`(?:${luckyOnlyGroup})`, "iu"));
-  }
-
   const customList = [...extra];
   const normPhrase = String(phrase || "").trim().toLowerCase();
-  if (normPhrase && normPhrase !== "lucky ai") {
+  if (normPhrase && normPhrase !== "lucky ai" && normPhrase !== "lucky") {
     customList.push(normPhrase);
   }
   for (const custom of customList.sort((a, b) => b.length - a.length)) {
@@ -474,7 +467,7 @@ function resetStuckStateLocks(source = "WATCHDOG") {
 function startStateLockWatchdog() {
   clearStateLockWatchdog();
   stateWatchdogTimer = setInterval(() => {
-    if (!isEnabled) return;
+    if (!isEnabled || quietMode.isManualMuted()) return;
     if (resetStuckStateLocks("WATCHDOG_10S")) return;
 
     if (
@@ -570,6 +563,13 @@ function startWakeWordViaTerminalFallback(phrase, execInfo) {
           ? cmdLine.replace("WAKE_COMMAND:", "").trim()
           : wakeMatch.command;
 
+        if (quietMode.isQuietActive()) {
+          logger.info(
+            "WakeWordSkill",
+            "[QUIET_MODE] 靜音模式/時段中，已忽略喚醒詞",
+          );
+          return;
+        }
         const blockReason = getLockBlockReason();
         if (blockReason) {
           logger.info(
@@ -603,7 +603,15 @@ function startWakeWordViaTerminalFallback(phrase, execInfo) {
 }
 
 function startWakeWordListener() {
-  if (!isEnabled || isCapturingCommand || isSpeakingReply || wakeProc) return;
+  if (
+    !isEnabled ||
+    quietMode.isManualMuted() ||
+    isCapturingCommand ||
+    isSpeakingReply ||
+    wakeProc
+  ) {
+    return;
+  }
 
   if (
     typeof recordSkill.isRecordingActive === "function" &&
@@ -708,6 +716,13 @@ function startWakeWordListener() {
         );
         const wakeMatch = extractWakeCommand(lastHeardSnippet, phrase);
         if (wakeMatch.matched) {
+          if (quietMode.isQuietActive()) {
+            logger.info(
+              "WakeWordSkill",
+              "[QUIET_MODE] 靜音模式/時段中，已忽略喚醒詞",
+            );
+            continue;
+          }
           const blockReason = getLockBlockReason();
           if (blockReason) {
             logger.info(
@@ -739,6 +754,13 @@ function startWakeWordListener() {
           }
         }
       } else if (line.includes("WAKE_DETECTED")) {
+        if (quietMode.isQuietActive()) {
+          logger.info(
+            "WakeWordSkill",
+            "[QUIET_MODE] 靜音模式/時段中，已忽略喚醒詞",
+          );
+          return;
+        }
         const blockReason = getLockBlockReason();
         if (blockReason) {
           logger.info(
@@ -1373,6 +1395,13 @@ async function captureVoiceTurn({
 
 async function handleWakeWordTriggered(initialCommand = "") {
   if (!globalBotRef) return;
+  if (quietMode.isQuietActive()) {
+    logger.info(
+      "WakeWordSkill",
+      "[QUIET_MODE] 靜音模式/時段中，已忽略喚醒詞",
+    );
+    return;
+  }
   if (isCapturingCommand || isSpeakingReply) {
     logger.info(
       "WakeWordSkill",
@@ -1390,17 +1419,46 @@ async function handleWakeWordTriggered(initialCommand = "") {
   });
 }
 
+function pauseForMute() {
+  setCapturingLock(false);
+  setSpeakingLock(false);
+  pendingWakeCommand = "";
+  stopWakeWordListener(true);
+  logger.info("WakeWordSkill", "🔇 [QUIET_MODE] 已暫停背景喚醒詞監聽與現場語音");
+}
+
+function resumeFromUnmute() {
+  if (!isEnabled || quietMode.isManualMuted()) return;
+  setCapturingLock(false);
+  setSpeakingLock(false);
+  startStateLockWatchdog();
+  startWakeWordListener();
+  logger.info("WakeWordSkill", "👂 [QUIET_MODE] 已立即恢復背景喚醒詞監聽");
+}
+
 module.exports = {
   name: "Wake Word Listener",
   description: "「Lucky AI」現場語音喚醒監聽",
+  pauseForMute,
+  resumeFromUnmute,
   init: (bot) => {
     globalBotRef = bot;
     isEnabled =
       (process.env.WAKEWORD_ENABLED || "true").toLowerCase() === "true";
-    if (isEnabled) {
-      startStateLockWatchdog();
-      setTimeout(startWakeWordListener, 3000);
-    }
+    quietMode
+      .initQuietMode()
+      .catch(() => {})
+      .finally(() => {
+        if (isEnabled && !quietMode.isManualMuted()) {
+          startStateLockWatchdog();
+          setTimeout(startWakeWordListener, 3000);
+        } else if (quietMode.isManualMuted()) {
+          logger.info(
+            "WakeWordSkill",
+            "🔇 偵測到手動靜音狀態生效中，暫不啟動背景喚醒詞監聽",
+          );
+        }
+      });
   },
   commands: [
     {
@@ -1437,20 +1495,24 @@ module.exports = {
           );
         }
 
-        const statusStr = isEnabled
-          ? isSpeakingReply
-            ? "🔊 正在現場語音回覆中"
-            : wakeProc
-              ? "🟢 正在監聽中"
-              : isCapturingCommand
-                ? "🎙️ 正在智能錄音處理中"
-                : "🟡 待命重連中"
-          : "🔴 已關閉";
+        const quietSt = quietMode.getQuietStatus();
+        const statusStr = quietSt.manualMuted
+          ? "🔇 手動靜音中 (/mute)"
+          : isEnabled
+            ? isSpeakingReply
+              ? "🔊 正在現場語音回覆中"
+              : wakeProc
+                ? "🟢 正在監聽中"
+                : isCapturingCommand
+                  ? "🎙️ 正在智能錄音處理中"
+                  : "🟡 待命重連中"
+            : "🔴 已關閉";
         return bot.safeSendMessage(
           chatId,
           `👂 *語音喚醒監聽狀態*\n` +
             `• 喚醒詞：\`${phrase}\`\n` +
-            `• AI 音節要求：${isRequireAIEnabled() ? "嚴格雙段 (Lucky + AI 諧音)" : "寬鬆單段 (僅需 Lucky/拉奇)"}\n` +
+            `• AI 音節要求：嚴格 3 音節 (Lucky + AI / A I)\n` +
+            `• 勿擾/靜音：${quietSt.active ? `🔇 啟用中 (${quietSt.reason})` : `🔊 正常 (每日勿擾 ${quietSt.start}-${quietSt.end})`}\n` +
             `• 狀態：${statusStr}\n` +
             `• 使用咪高風：\`${activeMicDevice}\`\n` +
             `• 即時音量峰值：\`${latestMicPeak}\` (講嘢時應大於 0.02)\n` +

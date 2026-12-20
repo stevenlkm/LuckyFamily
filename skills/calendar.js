@@ -5,6 +5,7 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const logger = require("../utils/logger");
+const quietMode = require("../utils/quietMode");
 const redisClient = require("../utils/redisClient");
 const ttsSkill = require("./tts");
 
@@ -164,16 +165,24 @@ function runCalendarAiWorker(
       });
 
       if (triggerVoice && events.length > 0) {
-        const fallback = buildFallbackBilingualVoice(mode, events);
-        const voiceZh = result.voiceZh || fallback.voiceZh;
-        const voiceEn = result.voiceEn || fallback.voiceEn;
-        logger.info(
-          "CalendarSkill",
-          `🔊 雙語語音提醒 (Sin-Ji -> 0.4s -> Samantha): "${voiceZh}" | "${voiceEn}"`,
-        );
-        ttsSkill.speakBilingual(voiceZh, voiceEn, { pauseMs: 400 }).catch((vErr) => {
-          logger.warn("CalendarSkill", `雙語語音播報異常: ${vErr.message}`);
-        });
+        if (quietMode.isQuietActive()) {
+          const st = quietMode.getQuietStatus();
+          logger.info(
+            "CalendarSkill",
+            `[QUIET_MODE] ${st.reason}中，已跳過行事曆雙語語音播報（保留 Telegram 文字通知）`,
+          );
+        } else {
+          const fallback = buildFallbackBilingualVoice(mode, events);
+          const voiceZh = result.voiceZh || fallback.voiceZh;
+          const voiceEn = result.voiceEn || fallback.voiceEn;
+          logger.info(
+            "CalendarSkill",
+            `🔊 雙語語音提醒 (Sin-Ji -> 0.4s -> Samantha): "${voiceZh}" | "${voiceEn}"`,
+          );
+          ttsSkill.speakBilingual(voiceZh, voiceEn, { pauseMs: 400 }).catch((vErr) => {
+            logger.warn("CalendarSkill", `雙語語音播報異常: ${vErr.message}`);
+          });
+        }
       }
     } else {
       logger.error("CalendarSkill", `Ollama 行事曆分析失敗: ${result.error}`);

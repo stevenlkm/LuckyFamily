@@ -4,6 +4,7 @@ const path = require("path");
 const os = require("os");
 const recordSkill = require("./record");
 const logger = require("../utils/logger");
+const quietMode = require("../utils/quietMode");
 const lineRichMenu = require("../utils/lineRichMenu");
 
 let googleCast = null;
@@ -324,6 +325,14 @@ function synthesizeBilingualCastMp3(zhAiff, enAiff, outMp3, pauseSec = 0.4) {
  * 雙語語音播報：先廣東話 (Sin-Ji)、停頓 0.4 秒後再讀英文 (Samantha)，支援本機與 Google Cast
  */
 async function speakBilingual(zhText, enText, options = {}) {
+  if (quietMode.isQuietActive()) {
+    const st = quietMode.getQuietStatus();
+    logger.info(
+      "TtsSkill",
+      `[QUIET_MODE] ${st.reason}中，已跳過雙語現場喇叭播報`,
+    );
+    return;
+  }
   const cleanZh = String(zhText || "").trim();
   const cleanEn = String(enText || "").trim();
   if (!cleanZh && !cleanEn) return;
@@ -450,6 +459,18 @@ async function broadcastText(bot, msg, textToSay, customMask = null) {
 
   const { playLocal, castDevices, activeLabels } =
     resolveTargetsByBitmask(targetMask);
+
+  if (quietMode.isQuietActive()) {
+    const st = quietMode.getQuietStatus();
+    logger.info(
+      "TtsSkill",
+      `[QUIET_MODE] ${st.reason}中，已跳過現場喇叭播報: "${textToSay}"`,
+    );
+    return bot.safeSendMessage(
+      chatId,
+      `🔇 目前處於${st.reason}，已跳過現場喇叭播報（僅保留文字通知）："${textToSay}"`,
+    );
+  }
 
   if (!playLocal && castDevices.length === 0) {
     const warnMsg = lineMode

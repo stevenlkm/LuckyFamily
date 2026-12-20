@@ -18,9 +18,7 @@ let rmsThreshold = max(0.0, Float(env["WAKEWORD_RMS_THRESHOLD"] ?? "") ?? 0.0)
 let restartIntervalSec = max(10.0, Double(env["WAKEWORD_RESTART_INTERVAL_SEC"] ?? "") ?? 45.0)
 let errorRetryDelaySec = max(0.05, (Double(env["WAKEWORD_ERROR_RETRY_MS"] ?? "") ?? 250.0) / 1000.0)
 let recognizerLocale = (env["WAKEWORD_LOCALE"] ?? "en-US").trimmingCharacters(in: .whitespacesAndNewlines)
-let requireAI = (env["WAKEWORD_REQUIRE_AI"] ?? "true")
-    .trimmingCharacters(in: .whitespacesAndNewlines)
-    .lowercased() != "false"
+let requireAI = true
 
 let luckyVariants = [
     "lucky",
@@ -30,7 +28,6 @@ let luckyVariants = [
     "laki",
     "la ki",
     "la key",
-    "luckily",
     "樂奇",
     "拉奇",
     "六奇",
@@ -47,17 +44,16 @@ let aiVariants = [
     "a.i",
     "a i",
     "ai",
+    "a.1.",
+    "a.1",
+    "a 1",
+    "a1",
     "eye",
     "ay",
     "ei",
-    "hi",
-    "hey",
-    "i",
     "愛",
     "哀",
-    "矮",
     "唉",
-    "阿",
     "哎",
     "挨",
     "艾"
@@ -66,12 +62,12 @@ let aiVariants = [
 let extraVariants = (env["WAKEWORD_EXTRA_VARIANTS"] ?? "")
     .split(separator: ",")
     .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-    .filter { !$0.isEmpty }
+    .filter { !$0.isEmpty && $0 != "lucky" }
 
-// 強制 Apple SFSpeechRecognizer 優先辨識 Lucky AI 4 個音節與常用粵語音譯
+// 強制 Apple SFSpeechRecognizer 優先辨識 Lucky AI 3 個音節與常用粵語音譯
 let contextualHints: [String] = {
     var seen = Set<String>()
-    let base = ["Lucky AI", "Lucky", "AI", "拉奇", "樂奇", wakePhrase] + extraVariants
+    let base = ["Lucky AI", "Lucky A I", "AI", "拉奇", "樂奇", wakePhrase] + extraVariants
     return base.filter { item in
         let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -92,6 +88,9 @@ func buildPartPattern(_ part: String, boundaryStart: Bool, boundaryEnd: Bool) ->
 
 let wakeRegexes: [NSRegularExpression] = {
     var patterns: [String] = []
+    // 嚴格匹配 Lucky + AI / A I / A.I. / A1 3 音節組合（不可僅憑單字 Lucky 觸發）
+    patterns.append("(?<![a-z0-9])lucky[\\s\\p{P}]*(?:a\\s*\\.?\\s*i\\.?|a\\.?1\\.?)(?![a-z0-9])")
+
     let luckyGroup = luckyVariants
         .sorted { $0.count > $1.count }
         .map { buildPartPattern($0, boundaryStart: true, boundaryEnd: false) }
@@ -104,16 +103,8 @@ let wakeRegexes: [NSRegularExpression] = {
     // 允許 Lucky 與 AI 之間有空格、標點或連讀
     patterns.append("(?:\(luckyGroup))[\\s\\p{P}]*(?:\(aiGroup))")
 
-    if !requireAI {
-        let luckyOnlyGroup = luckyVariants
-            .sorted { $0.count > $1.count }
-            .map { buildPartPattern($0, boundaryStart: true, boundaryEnd: true) }
-            .joined(separator: "|")
-        patterns.append("(?:\(luckyOnlyGroup))")
-    }
-
     var customPhrases = extraVariants
-    if wakePhrase != "lucky ai" && !wakePhrase.isEmpty {
+    if wakePhrase != "lucky ai" && wakePhrase != "lucky" && !wakePhrase.isEmpty {
         customPhrases.append(wakePhrase)
     }
     for custom in customPhrases.sorted(by: { $0.count > $1.count }) {
